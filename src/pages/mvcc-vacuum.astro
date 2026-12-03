@@ -1,0 +1,282 @@
+---
+import Base from '../layouts/Base.astro';
+---
+<Base slug="mvcc-vacuum" titulo="MVCC, transações e VACUUM" lede="No Postgres, um UPDATE não sobrescreve a linha no lugar: ele cria uma versão nova e marca a antiga como morta. Rode atualizações com um leitor aberto e veja o que o VACUUM consegue — ou não — limpar." fontesUsadas={['pgMvcc', 'pgVacuum', 'pgIso', 'pgHot', 'interdb']}>
+  <section class="band mint wide" aria-label="Simulador de MVCC e VACUUM">
+    <div class="ctrls">
+      <button id="m-upd" class="pri">UPDATE preco (+10)</button>
+      <button id="m-t1" aria-pressed="true">Fechar leitor antigo (T1)</button>
+      <button id="m-vac">Rodar VACUUM</button>
+      <button id="m-rst">Recomeçar</button>
+    </div>
+
+    <div class="mvcc-stage">
+      <div class="heap-box">
+        <div class="heap-hd">
+          <b>Página 0 do heap (8 KB) · tabela <code>produtos</code></b>
+          <span class="vm" id="m-vm"></span>
+        </div>
+        <div class="slots" id="m-slots"></div>
+        <div class="mkey">
+          <span><i class="lv"></i>viva</span>
+          <span><i class="hd"></i>morta, mas retida por T1</span>
+          <span><i class="cl"></i>morta, limpável pelo VACUUM</span>
+          <span><i class="fr"></i>espaço livre</span>
+        </div>
+      </div>
+
+      <aside class="views" aria-live="polite">
+        <div class="vcard" id="m-v1"></div>
+        <div class="vcard" id="m-v2"></div>
+      </aside>
+    </div>
+
+    <div class="read" aria-live="polite">
+      <span>xid atual <b id="m-xid">101</b></span>
+      <span>Vivas <b id="m-live">1</b></span>
+      <span>Mortas <b id="m-dead">1</b></span>
+      <span id="m-msg"></span>
+    </div>
+  </section>
+
+  <article class="prose">
+    <h2>Por que leitor não bloqueia escritor</h2>
+    <p>Em bancos mais antigos, um <code>SELECT</code> precisava travar a linha para não ler um dado pela metade enquanto um <code>UPDATE</code> gravava. O Postgres resolve isso com <strong>MVCC</strong> (<em>Multi-Version Concurrency Control</em>): em vez de sobrescrever a linha no lugar, cada alteração grava uma versão nova da tupla na página.</p>
+    <p>Cada tupla carrega dois números de transação invisíveis no cabeçalho:</p>
+    <ul>
+      <li><strong><code>xmin</code></strong>: o ID da transação que <em>criou</em> aquela versão da linha.</li>
+      <li><strong><code>xmax</code></strong>: o ID da transação que a <em>apagou ou substituiu</em> (zero enquanto a versão está viva).</li>
+    </ul>
+    <p>Quando uma transação faz uma consulta, ela recebe uma <strong>foto (snapshot)</strong> dizendo quais transações já tinham feito <code>COMMIT</code> naquele instante. A partir daí, a regra é simples: uma versão é visível se o <code>xmin</code> já estava commitado na foto e o <code>xmax</code> ainda não estava. Por isso, na simulação acima, <code>T1</code> continua vendo o preço 100 enquanto qualquer consulta nova já vê 110 — sem nenhum lock entre elas.</p>
+<pre><code>-- você pode ver ctid, xmin e xmax em qualquer tabela do Postgres
+SELECT ctid, xmin, xmax, id, preco FROM produtos LIMIT 5;</code></pre>
+    <p>Quem quiser "abrir" uma página de 8 KB de verdade no laboratório (inclusive para ver tuplas mortas antes do <code>VACUUM</code> ou cabeçalhos de B-tree) pode usar a extensão oficial <code>pageinspect</code> (<code>heap_page_items</code> e <code>bt_page_stats</code>). Esse mesmo mecanismo de novas versões explica por que, na <a href="./indices.html">lição 1</a>, as linhas ficam embaralhadas no heap depois de vários <code>UPDATE</code>s.</p>
+
+    <h2>O preço: tuplas mortas, bloat e VACUUM</h2>
+    <p>As versões antigas não desaparecem sozinhas quando a transação termina. Elas continuam ocupando espaço na página até o <strong><code>VACUUM</code></strong> passar (normalmente disparado em segundo plano pelo <em>autovacuum</em>). O trabalho do <code>VACUUM</code> tem quatro partes:</p>
+    <ol>
+      <li><strong>Liberar espaço na página</strong>: marca tuplas mortas que ninguém mais pode ver como reutilizáveis e atualiza o <em>Free Space Map</em> (FSM), para que novos <code>INSERT</code>s e <code>UPDATE</code>s usem aqueles buracos.</li>
+      <li><strong>Limpar os índices</strong>: remove as entradas de índice que ainda apontavam para os <code>ctid</code>s das tuplas mortas.</li>
+      <li><strong>Atualizar o <em>Visibility Map</em> (VM)</strong>: marca páginas onde todas as tuplas são visíveis para qualquer transação como <code>all-visible</code>. Sem isso, o <em>Index Only Scan</em> da <a href="./explain.html">lição 5</a> precisa ir ao heap conferir visibilidade (os famosos <code>Heap Fetches</code>).</li>
+      <li><strong>Congelar tuplas antigas (<code>FREEZE</code>)</strong>: evita o estouro do contador de transações (veja abaixo).</li>
+    </ol>
+    <div class="note warn"><strong>VACUUM vs. VACUUM FULL</strong>O <code>VACUUM</code> comum roda em paralelo com leituras e escritas e reaproveita espaço <em>dentro</em> dos arquivos existentes — o tamanho da tabela em disco quase não diminui. Já o <code>VACUUM FULL</code> reescreve a tabela inteira para devolver espaço ao sistema operacional, mas pega <code>ACCESS EXCLUSIVE</code> e trava tudo. Em produção, prefira ajustar o autovacuum ou usar ferramentas online como <code>pg_repack</code>.</div>
+
+    <h2>HOT updates: atualizando sem tocar nos índices</h2>
+    <p>Se todo <code>UPDATE</code> cria uma versão nova da linha com um novo <code>ctid</code>, todos os índices da tabela precisariam receber uma entrada nova — a menos que aconteça um <strong>HOT update</strong> (<em>Heap-Only Tuple</em>). Ele acontece automaticamente quando duas condições são verdadeiras:</p>
+    <ul>
+      <li>nenhuma coluna alterada pelo <code>UPDATE</code> faz parte de um índice;</li>
+      <li>existe espaço livre na <strong>mesma página de 8 KB</strong> para gravar a versão nova.</li>
+    </ul>
+    <p>Quando isso acontece, a tupla antiga guarda um ponteiro interno para a nova dentro da própria página, e nenhum índice precisa ser atualizado. Em tabelas que sofrem muitos <code>UPDATE</code>s, deixar folga proposital nas páginas (por exemplo, <code>ALTER TABLE contas SET (fillfactor = 80)</code>) aumenta drasticamente a taxa de HOT updates e reduz o <em>bloat</em> dos índices. Dá para medir a taxa atual direto nas estatísticas:</p>
+<pre><code>SELECT relname, n_tup_upd, n_tup_hot_upd,
+       round(n_tup_hot_upd * 100.0 / nullif(n_tup_upd, 0), 1) AS pct_hot
+FROM pg_stat_user_tables
+WHERE n_tup_upd &gt; 0
+ORDER BY n_tup_upd DESC LIMIT 10;</code></pre>
+
+    <h2>Uma transação longa trava a faxina inteira</h2>
+    <p>Faça o teste na simulação acima: rode <code>UPDATE</code> três ou quatro vezes com o leitor <code>T1</code> aberto e clique em <code>Rodar VACUUM</code>. <strong>Ele não limpa nada.</strong> Enquanto <code>T1</code> estiver aberto, qualquer versão morta depois do snapshot dele ainda pode ser lida — o <code>VACUUM</code> é obrigado a preservar todas elas.</p>
+    <p>Em produção, o vilão clássico não é só um relatório demorado: é uma aplicação que abre <code>BEGIN</code>, faz uma consulta, chama uma API externa (ou esquece de dar <code>COMMIT</code>) e fica horas no estado <code>idle in transaction</code>. Enquanto ela ficar ali parada, nenhuma tabela muito atualizada consegue reciclar espaço, o <em>bloat</em> dispara e as consultas desaceleram. Configure <code>idle_in_transaction_session_timeout</code> para cortar conexões esquecidas.</p>
+
+    <h2>Os três níveis de isolamento no Postgres</h2>
+    <p>O padrão SQL define quatro níveis de isolamento; o Postgres implementa três comportamentos distintos (<code>READ UNCOMMITTED</code> se comporta como <code>READ COMMITTED</code>, porque no Postgres nunca existe <em>dirty read</em>):</p>
+  </article>
+
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Nível</th><th>Foto (snapshot)</th><th>O que evita</th><th>O que ainda permite</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>READ COMMITTED</code><br><small>(padrão)</small></td>
+          <td>Uma foto nova a cada <strong>comando</strong>.</td>
+          <td>Dirty read (ler dado não commitado).</td>
+          <td>Non-repeatable read, phantom read, lost update entre dois comandos e write skew.</td>
+        </tr>
+        <tr>
+          <td><code>REPEATABLE READ</code></td>
+          <td>Uma única foto no início da <strong>transação</strong>.</td>
+          <td>Dirty read, non-repeatable read, phantom read e lost update (aborta a segunda escrita concorrente na mesma linha).</td>
+          <td>Write skew (duas transações leem o mesmo estado e alteram linhas <em>diferentes</em> quebrando uma regra global).</td>
+        </tr>
+        <tr>
+          <td><code>SERIALIZABLE</code></td>
+          <td>Foto única + rastreamento de dependências (<em>SSI</em>, <em>Serializable Snapshot Isolation</em>).</td>
+          <td>Todas as anomalias: garante resultado equivalente a rodar uma transação por vez.</td>
+          <td>Nenhuma anomalia — mas aborta transações conflitantes com <code>ERROR 40001</code>, exigindo retry na aplicação.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <article class="prose">
+    <p>Mesmo com MVCC evitando conflito entre leitores e escritores, duas transações que tentam alterar a mesma linha — ou um <code>ALTER TABLE</code> no meio do tráfego — ainda precisam coordenar quem passa primeiro. É exatamente o assunto das próximas duas lições: <a href="./locks.html">locks de tabela e linha</a> e <a href="./pessimista-otimista.html">lock pessimista e otimista</a>.</p>
+
+    <h2>Nunca desligue o autovacuum</h2>
+    <p>Os números de transação (<code>xmin</code>/<code>xmax</code>) têm 32 bits (~4 bilhões de transações, metade no passado e metade no futuro). Antes que o contador dê a volta (<em>transaction ID wraparound</em>), o <code>VACUUM</code> precisa "congelar" (<code>FREEZE</code>) linhas antigas para que continuem visíveis para sempre. Se o autovacuum ficar desligado ou bloqueado tempo demais, o Postgres recusa novas escritas para proteger os dados. Se o autovacuum parecer pesado, ajuste os parâmetros dele para rodar mais cedo e mais suave — nunca o desative.</p>
+<pre><code>-- tabelas com mais tuplas mortas aguardando VACUUM
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC LIMIT 10;</code></pre>
+  </article>
+
+  <style is:global>
+    .mvcc-stage{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:var(--space-md);align-items:start}
+    .heap-box{background:var(--panel);border:1.5px solid var(--ink);padding:var(--space-md)}
+    .heap-hd{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--space-xs);margin-bottom:var(--space-sm);font-size:15px}
+    .vm{font-family:var(--mono);font-size:13px;font-weight:700;padding:2px var(--space-xs);border:1px solid var(--ink)}
+    .vm.yes{background:var(--f-mint)}.vm.no{background:var(--f-butter)}
+    .slots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-xs)}
+    .slot{border:1.5px solid var(--ink);padding:var(--space-xs) var(--space-sm);background:var(--bg);font-size:14px;min-height:84px;display:flex;flex-direction:column;justify-content:space-between}
+    .slot.live{background:var(--f-mint);border-color:var(--mint);border-width:2px}
+    .slot.held{background:var(--f-butter);border-color:var(--ink);border-style:dashed}
+    .slot.dead{background:var(--f-peach);border-color:var(--coral);border-style:dashed}
+    .slot.free{background:var(--panel);border-color:var(--line);color:var(--soft)}
+    .slot .top-r{display:flex;justify-content:space-between;align-items:baseline;gap:var(--space-xs);font-family:var(--mono);font-size:12.5px;color:var(--soft)}
+    .slot .val{font-weight:900;font-size:17px;color:var(--ink);margin:2px 0}
+    .slot .meta{font-family:var(--mono);font-size:12px;color:var(--ink)}
+    .slot .st{font-size:12.5px;font-weight:700;margin-top:2px}
+    .mkey{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-md);font-size:13.5px;color:var(--soft);margin-top:var(--space-sm)}
+    .mkey i{display:inline-block;width:13px;height:13px;margin-right:var(--space-2xs);vertical-align:-2px;border:1.5px solid var(--ink)}
+    .mkey .lv{background:var(--f-mint);border-color:var(--mint)}
+    .mkey .hd{background:var(--f-butter);border-style:dashed}
+    .mkey .cl{background:var(--f-peach);border-color:var(--coral);border-style:dashed}
+    .mkey .fr{background:var(--panel);border-color:var(--line)}
+    .views{display:grid;gap:var(--space-sm)}
+    .vcard{background:var(--panel);border:1.5px solid var(--ink);padding:var(--space-sm) var(--space-md)}
+    .vcard.off{opacity:.65;border-style:dashed}
+    .vcard small{display:block;font-family:var(--mono);font-size:12.5px;color:var(--soft);margin-bottom:var(--space-2xs)}
+    .vcard h3{font-size:19px;margin:0 0 var(--space-2xs)}
+    .vcard .seen{font-family:var(--mono);font-size:15px;font-weight:700;background:var(--code);padding:var(--space-2xs) var(--space-xs);border:1px solid var(--line);display:inline-block;margin-bottom:var(--space-2xs)}
+    .vcard p{font-size:14.5px;margin:0;color:var(--soft)}
+    @media(max-width:860px){.mvcc-stage{grid-template-columns:minmax(0,1fr)}}
+    @media(max-width:520px){.slots{grid-template-columns:minmax(0,1fr)}}
+  </style>
+  <script is:inline>
+  {
+    const $ = (id) => document.getElementById(id);
+    const MAX = 6;
+    let slots, xid, preco, t1Snap, allVisible, msg;
+
+    function reset() {
+      xid = 100; preco = 100; t1Snap = 100; allVisible = false;
+      slots = Array.from({ length: MAX }, () => null);
+      slots[0] = { xmin: 100, xmax: null, preco: 100 };
+      // abre já com um UPDATE feito enquanto T1 está aberto
+      doUpdate(true);
+      msg = 'T1 abriu no xid 100 e segue aberto. Um UPDATE no xid 101 criou (0,2); tente rodar VACUUM agora.';
+      render();
+    }
+
+    function visibleAt(snap) {
+      return slots.findIndex((t) => t && t.xmin <= snap && (t.xmax === null || t.xmax > snap));
+    }
+
+    function isHeld(t) {
+      return t && t.xmax !== null && t1Snap !== null && t.xmax > t1Snap;
+    }
+
+    function doUpdate(silent = false) {
+      const liveIx = slots.findIndex((t) => t && t.xmax === null);
+      const freeIx = slots.findIndex((t) => t === null);
+      if (freeIx === -1) {
+        msg = 'Página cheia (6/6 slots ocupados)! Sem espaço aqui, o Postgres abriria outra página — bloat crescendo. Feche T1 (se aberto) e rode VACUUM.';
+        if (!silent) render();
+        return;
+      }
+      xid++;
+      preco += 10;
+      slots[liveIx].xmax = xid;
+      slots[freeIx] = { xmin: xid, xmax: null, preco };
+      allVisible = false;
+      if (!silent) {
+        msg = `xid ${xid}: marcou (0,${liveIx + 1}) com xmax=${xid} e gravou preco=${preco} em (0,${freeIx + 1}) na mesma página (HOT se nenhuma coluna indexada mudou).`;
+        render();
+      }
+    }
+
+    function toggleT1() {
+      if (t1Snap === null) {
+        t1Snap = xid;
+        msg = `T1 abriu um snapshot no xid ${t1Snap}. Versões alteradas depois disso ficarão retidas até T1 encerrar.`;
+      } else {
+        const old = t1Snap;
+        t1Snap = null;
+        msg = `T1 (snapshot xid ${old}) encerrou. As tuplas mortas agora podem ser limpas pelo VACUUM.`;
+      }
+      render();
+    }
+
+    function runVacuum() {
+      let cleaned = 0, held = 0;
+      slots.forEach((t, i) => {
+        if (!t || t.xmax === null) return;
+        if (isHeld(t)) held++;
+        else { slots[i] = null; cleaned++; }
+      });
+      const deadLeft = slots.filter((t) => t && t.xmax !== null).length;
+      if (deadLeft === 0 && (t1Snap === null || slots.every((t) => !t || t.xmin <= t1Snap))) {
+        allVisible = true;
+      }
+      if (cleaned > 0 && held === 0) {
+        msg = `VACUUM limpou ${cleaned} tupla(s) morta(s)${allVisible ? ' e marcou a página como all-visible no Visibility Map (Index Only Scan liberado).' : '.'}`;
+      } else if (cleaned > 0 && held > 0) {
+        msg = `VACUUM limpou ${cleaned} tupla(s) antiga(s), mas reteve ${held} porque T1 (xid ${t1Snap}) ainda pode lê-la(s).`;
+      } else if (held > 0) {
+        msg = `VACUUM não pôde limpar nada: ${held} tupla(s) morta(s) ainda estão visíveis para T1 (snapshot xid ${t1Snap}). Feche T1 e tente de novo.`;
+      } else {
+        msg = allVisible ? 'Nada para limpar; página já está limpa e all-visible.' : 'Nada para limpar agora.';
+      }
+      render();
+    }
+
+    function render() {
+      const live = slots.filter((t) => t && t.xmax === null).length;
+      const dead = slots.filter((t) => t && t.xmax !== null).length;
+      const btnT1 = $('m-t1');
+      btnT1.setAttribute('aria-pressed', t1Snap !== null ? 'true' : 'false');
+      btnT1.textContent = t1Snap !== null ? `Fechar leitor antigo (T1 · xid ${t1Snap})` : 'Abrir leitor (T1)';
+
+      const vm = $('m-vm');
+      vm.className = 'vm ' + (allVisible ? 'yes' : 'no');
+      vm.textContent = allVisible ? 'VM: all-visible (Index Only ok)' : 'VM: não all-visible (vai ao heap)';
+
+      $('m-slots').innerHTML = slots.map((t, i) => {
+        const ctid = `(0,${i + 1})`;
+        if (!t) {
+          return `<div class="slot free"><div class="top-r"><span>ctid ${ctid}</span><span>livre</span></div><div class="val">—</div><div class="meta">disponível para reuso</div></div>`;
+        }
+        const state = t.xmax === null ? 'live' : isHeld(t) ? 'held' : 'dead';
+        const label = state === 'live' ? 'viva (atual)' : state === 'held' ? `morta · retida por T1` : 'morta · limpável';
+        return `<div class="slot ${state}">
+          <div class="top-r"><span>ctid ${ctid}</span><span>id = 1</span></div>
+          <div class="val">preco = ${t.preco}</div>
+          <div class="meta">xmin ${t.xmin} · xmax ${t.xmax ?? '–'}</div>
+          <div class="st">${label}</div>
+        </div>`;
+      }).join('');
+
+      const v1Ix = t1Snap !== null ? visibleAt(t1Snap) : -1;
+      const v2Ix = visibleAt(xid);
+      $('m-v1').className = 'vcard' + (t1Snap === null ? ' off' : '');
+      $('m-v1').innerHTML = t1Snap !== null
+        ? `<small>T1 · snapshot fixo no xid ${t1Snap}</small><h3>Leitor antigo (aberto)</h3><div class="seen">preco = ${slots[v1Ix].preco} · ctid (0,${v1Ix + 1})</div><p>Enxerga a versão cujo xmin ≤ ${t1Snap} e xmax &gt; ${t1Snap} (ou vazio). Nenhum UPDATE bloqueou T1.</p>`
+        : `<small>T1 · encerrada</small><h3>Sem leitor antigo aberto</h3><p>Nenhuma transação segura versões antigas. O VACUUM pode reciclar todas as tuplas mortas.</p>`;
+
+      $('m-v2').innerHTML = `<small>Nova consulta · snapshot xid ${xid}</small><h3>Leitor novo</h3><div class="seen">preco = ${slots[v2Ix].preco} · ctid (0,${v2Ix + 1})</div><p>Lê sempre a versão commitada mais recente, sem esperar T1 nem travar outros leitores.</p>`;
+
+      $('m-xid').textContent = xid;
+      $('m-live').textContent = live;
+      $('m-dead').textContent = dead;
+      $('m-msg').textContent = msg;
+    }
+
+    $('m-upd').addEventListener('click', () => doUpdate(false));
+    $('m-t1').addEventListener('click', toggleT1);
+    $('m-vac').addEventListener('click', runVacuum);
+    $('m-rst').addEventListener('click', reset);
+    reset();
+  }
+  </script>
+</Base>
+

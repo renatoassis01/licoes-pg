@@ -1,0 +1,148 @@
+---
+import Base from '../layouts/Base.astro';
+---
+<Base slug="b-tree" titulo="B-tree por dentro" lede="A estrutura por trás de quase todo índice: nós ordenados, folhas ligadas em lista, e uma altura que cresce devagar. Insira chaves e veja a árvore se dividir." fontesUsadas={['planetscale', 'luke', 'notion', 'interdb', 'pgIndexes']}>
+  <section class="band mint wide" aria-label="B+tree interativa">
+    <div class="ctrls">
+      <label for="k">Chave</label>
+      <input id="k" type="number" min="1" max="999" value="37" />
+      <button id="ins" class="pri">Inserir</button>
+      <button id="find">Buscar</button>
+      <button id="rnd">Inserir 5 aleatórias</button>
+      <label for="ord">Chaves por nó</label>
+      <select id="ord"><option>3</option><option selected>4</option><option>5</option><option>6</option></select>
+      <button id="rst">Recomeçar</button>
+    </div>
+    <div class="scroll tree" id="tb"><svg id="ts" role="img" aria-label="Árvore B+"></svg></div>
+    <div class="read" aria-live="polite">
+      <span>Chaves <b id="r-n">0</b></span>
+      <span>Altura <b id="r-h">0</b></span>
+      <span>Divisões <b id="r-s">0</b></span>
+      <span>Páginas visitadas na última operação <b id="r-v">0</b></span>
+      <span id="r-m"></span>
+    </div>
+  </section>
+
+  <article class="prose">
+    <h2>Raiz, nós internos e folhas</h2>
+    <p>Uma B-tree guarda chaves em nós. Cada nó cabe numa página do disco (8 KB no Postgres). Dentro do nó as chaves ficam ordenadas — então o banco usa <strong>busca binária em memória</strong> para achar a posição certa em poucas comparações — e entre duas chaves há um ponteiro para um filho cujas chaves ficam entre elas. A busca começa na raiz, escolhe o filho certo e repete até a folha. É uma página por nível: a altura da árvore é o número de leituras.</p>
+    <p>Todas as folhas ficam na mesma profundidade. A árvore nunca fica torta, porque ela cresce pela raiz: quando um nó enche, ele se divide em dois e sobe uma chave separadora para o pai. Quando a raiz enche, nasce uma raiz nova acima dela. Na figura, nós com borda vermelha acabaram de ser criados por uma divisão.</p>
+
+    <div class="note"><strong>Por que não usar uma árvore binária de busca (BST)?</strong>Em memória RAM, uma árvore binária balanceada é ótima. Em disco, não: cada nó teria apenas 1 chave e 2 filhos, desperdiçando a página de 8 KB. Para <strong>100 milhões de linhas</strong>, uma árvore binária teria <code>log<sub>2</sub>(100.000.000) ≈ 27</code> níveis — até 27 leituras de disco por busca. Empacotando centenas de chaves por página (alto <em>fanout</em>), a B-tree derruba a altura de 27 para <strong>3 ou 4 páginas</strong>.</div>
+
+    <h2>B-tree ou B+tree</h2>
+    <p>Na B-tree clássica, cada nó guarda chave e valor. Bancos de dados usam a variante <strong>B+tree</strong>:</p>
+    <ul>
+      <li>os nós internos guardam só chaves separadoras e ponteiros, então cabem mais chaves por página e a árvore fica mais baixa;</li>
+      <li>todos os valores ficam nas folhas, e as folhas são ligadas em lista (as setas na figura), o que permite ler uma faixa de chaves em ordem sem voltar à raiz.</li>
+    </ul>
+    <p>O índice B-tree do Postgres é uma B+tree no estilo Lehman e Yao, com um ponteiro extra para a página da direita em cada nível. Esse ponteiro permite buscas concorrentes enquanto outra transação divide uma página. Nas folhas, o valor guardado é o <code>ctid</code> da linha no heap.</p>
+
+    <h2>Por que três ou quatro níveis bastam</h2>
+    <p>O segredo é o tamanho do nó. Uma página tem 8 KB e uma entrada de índice com chave <code>bigint</code> ocupa uns 20 bytes, então cabem centenas de entradas por página. Cada nível multiplica a capacidade por esse número:</p>
+  </article>
+
+  <section class="calc wide" aria-label="Calculadora de altura">
+    <div class="card">
+      <div class="ctrls">
+        <label for="ty">Tipo da chave</label>
+        <select id="ty">
+          <option value="4">integer (4 bytes)</option>
+          <option value="8" selected>bigint (8 bytes)</option>
+          <option value="16">uuid (16 bytes)</option>
+          <option value="33">text com ~32 caracteres</option>
+        </select>
+        <label for="rows">Linhas na tabela</label>
+        <input id="rows" type="range" min="3" max="10" step="1" value="8" />
+        <b id="rows-v" class="num"></b>
+      </div>
+      <div class="levels" id="lv"></div>
+      <p class="small">Conta aproximada: página de 8.192 bytes menos cabeçalhos, folhas a 90% (o <code>fillfactor</code> padrão do B-tree), entrada = cabeçalho de 8 bytes + chave alinhada a 8 bytes + 4 bytes de ponteiro de linha. A leitura final no heap soma uma página.</p>
+    </div>
+  </section>
+
+  <article class="prose">
+    <p>Num exemplo pequeno: com 63 registros e 7 registros por página, o número de acessos é <code>log<sub>k+1</sub>(N+1)</code>, ou seja <code>log<sub>8</sub>(64) = 2</code>. Dois acessos ao disco. Numa escala maior (como no exemplo do InnoDB, no MySQL, com páginas de 16 KB), chaves de 8 bytes cabem 682 vezes por nó, e três níveis somam 682³, mais de 317 milhões de entradas.</p>
+    <div class="note"><strong>E na prática, quase tudo está na memória</strong>A raiz e os nós internos são lidos o tempo todo, então ficam no cache (<code>shared_buffers</code> no Postgres, <em>buffer pool</em> no InnoDB). Uma busca de três níveis costuma custar zero ou uma leitura real de disco: a da folha.</div>
+
+    <h2>Divisões, exclusões e ocupação</h2>
+    <p>Quando uma folha enche no meio da árvore, ela é dividida ao meio e as duas metades ficam cerca de 50% ocupadas. O Postgres tem um caso especial: se a chave nova é a maior de todas e cai na folha mais à direita, a página antiga fica cheia (até o <code>fillfactor</code>) e a nova começa quase vazia. Por isso índices em chaves crescentes ficam compactos. A próxima lição mostra essa diferença ao vivo.</p>
+    <p><strong>E quando você apaga linhas?</strong> Na teoria clássica de B-tree, deletar chaves de uma folha abaixo da metade dispara redistribuição ou junção (<em>merge</em>) com a folha vizinha. O Postgres faz diferente por causa do MVCC: o <code>DELETE</code> nem toca no índice na hora; depois, o <code>VACUUM</code> limpa as entradas mortas e <strong>só recicla uma página do índice quando ela esvazia por completo</strong> (não faz <em>merge</em> de páginas meio vazias). É por isso que tabelas com muitos deletes ou atualizações acumulam <em>index bloat</em> e às vezes ganham muito com <code>REINDEX INDEX CONCURRENTLY</code>.</p>
+    <div class="note"><strong>Deduplicação de chaves repetidas (PostgreSQL 13+)</strong>Quando uma coluna indexada repete muito o mesmo valor (como <code>cliente_id</code>, <code>cidade</code> ou <code>status</code>), a B-tree do Postgres não repete a chave inteira para cada linha na folha: ela armazena a chave uma vez seguida de uma lista compacta de <code>ctid</code>s (<em>posting list</em>). Isso encolhe índices com muitas duplicatas em 2× a 3× sem nenhuma mudança na aplicação.</div>
+
+    <h2>O que a B-tree sabe responder</h2>
+    <p>Como as chaves estão ordenadas, a B-tree serve para igualdade e para faixas: <code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>BETWEEN</code>, <code>IN</code>, <code>IS NULL</code> e <code>ORDER BY</code>. Também serve para <code>LIKE 'abc%'</code>, mas nunca para <code>LIKE '%abc'</code>: sem o começo da string, não há por onde entrar na árvore.</p>
+  </article>
+
+  <style is:global>
+    .tree{background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-xs);min-height:200px}
+    .tree{scrollbar-width:none}
+    .tree::-webkit-scrollbar{display:none}
+    .tree svg{display:block;margin:0 auto;max-width:none}
+    .calc{margin:var(--space-xs) 0 var(--space-lg)}
+    .levels{display:grid;gap:var(--space-xs);margin:var(--space-2xs) 0 var(--space-sm)}
+    .lvl{display:grid;grid-template-columns:7.5em minmax(0,1fr) auto;gap:var(--space-sm);align-items:center;font-size:15px}
+    .lvl .bar{height:26px;border-radius:0;background:var(--f-mint);border:1.5px solid var(--mint);min-width:6px}
+    .lvl .bar.heap{background:var(--f-blue);border-color:var(--blue)}
+    .lvl .v{font-variant-numeric:tabular-nums;white-space:nowrap}
+    .small{font-size:14px;color:var(--soft);margin:0;max-width:72ch}
+    @media(max-width:600px){.lvl{grid-template-columns:6em minmax(0,1fr);}.lvl .v{grid-column:2;white-space:normal}}
+  </style>
+  <script is:inline src="./btree.js"></script>
+  <script is:inline>
+  {
+    const $ = (id) => document.getElementById(id);
+    const svg = $('ts');
+    let tree, last = { hl: new Set(), hit: null, fresh: new Set(), msg: '' };
+    const seed0 = [5, 12, 18, 23, 30, 41, 44, 52, 57, 63, 70, 76, 81, 88, 94, 99, 15, 61];
+    function reset() {
+      tree = new BT.Tree(Number($('ord').value));
+      seed0.forEach((k) => tree.insert(k));
+      last = { hl: new Set(), hit: null, fresh: new Set(), msg: 'Árvore de exemplo com 18 chaves. Insira ou busque uma chave.' };
+      render();
+    }
+    function render() {
+      BT.draw(svg, tree, last);
+      $('r-n').textContent = tree.count;
+      $('r-h').textContent = tree.levels().length;
+      $('r-s').textContent = tree.splits;
+      $('r-v').textContent = last.hl.size;
+      $('r-m').textContent = last.msg;
+    }
+    function val() { const v = Math.round(Number($('k').value)); return v >= 1 && v <= 999 ? v : null; }
+    function ins(k) {
+      const before = tree.splits;
+      const { created, dup } = tree.insert(k);
+      last = { hl: new Set(tree.path(k)), hit: k, fresh: created, msg: dup ? `A chave ${k} já existe.` : tree.splits > before ? `Inserir ${k} encheu a página: ${tree.splits - before} divisão(ões).` : `${k} coube na folha sem divisão.` };
+    }
+    $('ins').addEventListener('click', () => { const k = val(); if (k === null) return; ins(k); render(); });
+    $('find').addEventListener('click', () => {
+      const k = val(); if (k === null) return;
+      const r = tree.search(k);
+      last = { hl: new Set(r.path), hit: r.found ? k : null, fresh: new Set(), msg: r.found ? `Achou ${k} lendo ${r.path.length} páginas.` : `${k} não existe: ${r.path.length} páginas lidas para ter certeza.` };
+      render();
+    });
+    $('rnd').addEventListener('click', () => { let k; for (let i = 0; i < 5; i++) { do { k = 1 + Math.floor(Math.random() * 999); } while (tree.search(k).found); ins(k); } last.msg = `Últimas 5 inseridas; a última foi ${k}.`; render(); });
+    $('k').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('ins').click(); });
+    $('ord').addEventListener('change', reset);
+    $('rst').addEventListener('click', reset);
+    reset();
+
+    // calculadora de altura
+    const fmt = new Intl.NumberFormat('pt-BR');
+    const big = (n) => n >= 1e9 ? fmt.format(n / 1e9) + (n >= 2e9 ? ' bilhões' : ' bilhão') : n >= 1e6 ? fmt.format(n / 1e6) + (n >= 2e6 ? ' milhões' : ' milhão') : fmt.format(n);
+    function calc() {
+      const key = Number($('ty').value), N = 10 ** Number($('rows').value);
+      const entry = 8 + Math.ceil(key / 8) * 8 + 4, usable = 8192 - 24 - 16;
+      const leafCap = Math.floor((usable * 0.9) / entry), innerCap = Math.floor(usable / (entry + 0));
+      $('rows-v').textContent = big(N) + ' linhas';
+      let leaves = Math.ceil(N / leafCap), rows = [{ n: 'Folhas', pages: leaves }], cur = leaves;
+      while (cur > 1) { cur = Math.ceil(cur / innerCap); rows.unshift({ n: cur === 1 ? 'Raiz' : 'Internos', pages: cur }); }
+      const h = rows.length, max = Math.log10(rows[rows.length - 1].pages + 1) || 1;
+      $('lv').innerHTML = rows.map((r) => `<div class="lvl"><span>${r.n}</span><span class="bar" style="width:${Math.max(2, (Math.log10(r.pages + 1) / max) * 100)}%"></span><span class="v">${fmt.format(r.pages)} página${r.pages > 1 ? 's' : ''}</span></div>`).join('') +
+        `<div class="lvl"><span>Resultado</span><span class="bar heap" style="width:${(h + 1) * 8}%"></span><span class="v"><b>${h} páginas de índice + 1 do heap</b>, ~${fmt.format(leafCap)} entradas por folha</span></div>`;
+    }
+    $('ty').addEventListener('change', calc); $('rows').addEventListener('input', calc); calc();
+  }
+  </script>
+</Base>

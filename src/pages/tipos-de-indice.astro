@@ -1,0 +1,181 @@
+---
+import Base from '../layouts/Base.astro';
+---
+<Base slug="tipos-de-indice" titulo="Multicoluna, único, parcial" lede="Um índice em (cidade, nome) é uma lista telefônica: ótimo para achar uma cidade, inútil para achar todo mundo chamado Ana. Escolha uma consulta e veja que parte do índice ela lê." fontesUsadas={['notion', 'lukeWhere', 'hussein', 'dlt', 'pgIndexes']}>
+  <section class="band butter wide" aria-label="Índice multicoluna">
+    <pre class="ddl"><code>CREATE INDEX clientes_cidade_nome ON clientes (cidade, nome);</code></pre>
+    <div class="ctrls" role="group" aria-label="Consultas">
+      <button data-q="0" aria-pressed="true">cidade = 'Recife'</button>
+      <button data-q="1" aria-pressed="false">cidade = 'Recife' AND nome &gt;= 'M'</button>
+      <button data-q="2" aria-pressed="false">nome = 'Ana'</button>
+      <button data-q="3" aria-pressed="false">cidade &gt;= 'Porto Alegre' AND nome = 'Ana'</button>
+    </div>
+    <div class="leaves" id="lv"></div>
+    <div class="verdict" id="vd" aria-live="polite"></div>
+    <div class="key"><span><i class="m"></i>linha devolvida</span><span><i class="r"></i>entrada lida e descartada</span><span><i class="s"></i>não lida</span></div>
+  </section>
+
+  <article class="prose">
+    <h2>Multicoluna: a ordem das colunas manda</h2>
+    <p>Um índice em <code>(cidade, nome)</code> ordena primeiro por cidade e, dentro de cada cidade, por nome. Ele serve para filtros na <strong>primeira coluna</strong>, ou na primeira e na segunda juntas. Filtrar só pela segunda coluna é como procurar “Ana” numa lista telefônica ordenada por cidade: ela aparece espalhada.</p>
+    <p>A regra prática do <em>Use The Index, Luke!</em>: <strong>colunas de igualdade primeiro, colunas de faixa depois</strong>. Na consulta 4, a faixa em <code>cidade</code> vem antes e obriga o banco a ler tudo de Porto Alegre em diante, conferindo o nome entrada por entrada. Um índice em <code>(nome, cidade)</code> responderia a mesma consulta lendo só as entradas certas.</p>
+    <div class="note"><strong>Skip scan no PostgreSQL 18</strong>A partir da versão 18, o Postgres consegue usar um índice multicoluna mesmo sem filtro na primeira coluna, “pulando” de cidade em cidade. Isso só compensa quando a primeira coluna tem poucos valores distintos. A regra da ordem das colunas continua valendo.</div>
+    <p><strong>Direção da ordenação (<code>ASC</code>/<code>DESC</code> e <code>NULLS LAST</code>):</strong> num índice de uma coluna só, a B-tree lê para frente ou para trás igualmente bem. Mas num índice multicoluna com direções mistas — por exemplo, <code>ORDER BY cliente_id ASC, criado_em DESC</code> — um índice padrão <code>(cliente_id, criado_em)</code> não serve e o Postgres acaba fazendo um <code>Sort</code>. O mesmo acontece se a consulta pede <code>DESC NULLS LAST</code> numa coluna que aceita nulos (a leitura reversa de <code>ASC</code> devolve <code>DESC NULLS FIRST</code>). Alinhe o índice à consulta:</p>
+<pre><code>CREATE INDEX CONCURRENTLY pedidos_cliente_recentes
+  ON pedidos (cliente_id ASC, criado_em DESC NULLS LAST);</code></pre>
+    <p>Índices multicoluna devem ser usados com moderação. Na maioria das vezes, um índice numa coluna só basta e economiza espaço. Índices com mais de três colunas raramente compensam.</p>
+
+    <h2>Único</h2>
+    <p>Um índice único impede duas linhas com o mesmo valor indexado. O Postgres cria um automaticamente para toda <code>PRIMARY KEY</code> e toda restrição <code>UNIQUE</code>: é ele que garante a regra. Valores <code>NULL</code> não são considerados iguais entre si, a menos que você use <code>NULLS NOT DISTINCT</code> (PostgreSQL 15+). Num índice único multicoluna, só é rejeitada a linha em que <em>todas</em> as colunas repetem.</p>
+<pre><code>CREATE UNIQUE INDEX CONCURRENTLY usuarios_email_uq ON usuarios (email);</code></pre>
+
+    <h2>Parcial</h2>
+    <p>Um índice parcial guarda só as linhas que passam num <code>WHERE</code>. A motivação principal é não indexar valores comuns: uma consulta que busca um valor presente em boa parte da tabela não vai usar o índice mesmo. O índice fica menor, as buscas ficam mais rápidas, e inserções que não satisfazem a condição nem tocam nele.</p>
+<pre><code>-- 2% dos pedidos estão pendentes; ninguém busca os entregues por status
+CREATE INDEX CONCURRENTLY pedidos_pendentes
+  ON pedidos (criado_em) WHERE status = 'pendente';
+
+-- soft delete com unicidade: permite recadastrar um e-mail já apagado
+CREATE UNIQUE INDEX CONCURRENTLY usuarios_email_ativo_uq
+  ON usuarios (email) WHERE deleted_at IS NULL;</code></pre>
+    <p>A consulta precisa repetir a condição (<code>WHERE status = 'pendente'</code> ou <code>WHERE deleted_at IS NULL</code>) para o planejador saber que pode usar o índice. Em tabelas com <em>soft delete</em>, combinar <code>UNIQUE</code> com <code>WHERE deleted_at IS NULL</code> resolve o caso clássico de registros apagados que não devem bloquear novos cadastros — e ainda evita que linhas deletadas inchem o índice.</p>
+
+    <h2>Por expressão</h2>
+    <p>A coluna do índice pode ser o resultado de uma função ou expressão. Serve para consultas que filtram por um valor calculado. Custa mais para manter, porque a expressão é recalculada a cada inserção e atualização, então só vale quando a consulta é frequente. E a consulta precisa usar <em>exatamente</em> a mesma expressão.</p>
+<pre><code>CREATE INDEX CONCURRENTLY usuarios_email_lower ON usuarios (lower(email));
+
+SELECT * FROM usuarios WHERE lower(email) = 'ana@exemplo.com';  -- usa
+SELECT * FROM usuarios WHERE email = 'Ana@Exemplo.com';         -- não usa</code></pre>
+
+    <h2>Cobertura com INCLUDE</h2>
+    <p>Colunas em <code>INCLUDE</code> ficam só nas folhas, não entram na ordenação, e permitem <em>Index Only Scan</em>: o banco responde sem ir ao heap — desde que o <code>VACUUM</code> mantenha o <em>visibility map</em> atualizado (se a tabela recebe muitos <code>UPDATE</code>s e o autovacuum não acompanha, o plano acaba voltando ao heap em <em>Heap Fetches</em>; veja a lição de <a href="./mvcc-vacuum.html">MVCC e VACUUM</a>).</p>
+<pre><code>CREATE INDEX CONCURRENTLY pedidos_cliente
+  ON pedidos (cliente_id) INCLUDE (total, status);</code></pre>
+
+    <div class="note warn"><strong>Pegadinha clássica: chaves estrangeiras não criam índice</strong>Ao contrário do MySQL (InnoDB), declarar <code>REFERENCES clientes(id)</code> no Postgres <strong>não</strong> cria índice na coluna filha. Sem esse índice, um <code>JOIN</code> por <code>cliente_id</code> faz <code>Seq Scan</code> e um <code>DELETE</code> em <code>clientes</code> precisa varrer a tabela filha inteira para garantir que não há órfãos — segurando locks bem mais tempo. Crie o índice explicitamente:
+<pre style="margin-top:var(--space-xs);margin-bottom:0"><code>CREATE INDEX CONCURRENTLY pedidos_cliente_id_idx ON pedidos (cliente_id);</code></pre></div>
+
+    <h2>O que a B-tree entende</h2>
+    <p>O planejador considera um índice B-tree quando a coluna indexada aparece comparada com um destes operadores:</p>
+  </article>
+
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Operador ou construção</th><th>Usa B-tree?</th><th>Observação</th></tr></thead>
+      <tbody>
+        <tr><td><code>&lt;  &lt;=  =  &gt;=  &gt;</code></td><td><span class="tag">sim</span></td><td>Igualdade e faixas, o caso clássico.</td></tr>
+        <tr><td><code>BETWEEN</code>, <code>IN (...)</code>, <code>= ANY(array)</code></td><td><span class="tag">sim</span></td><td>São combinações dos operadores acima.</td></tr>
+        <tr><td><code>IS NULL</code>, <code>IS NOT NULL</code></td><td><span class="tag">sim</span></td><td>O Postgres indexa NULLs (ao contrário do Oracle). Para <code>IS NOT NULL</code>, só compensa quando quase tudo é NULL — senão, prefira índice parcial.</td></tr>
+        <tr><td><code>LIKE 'foo%'</code>, <code>~ '^foo'</code></td><td><span class="tag mid">às vezes</span></td><td>Só com o padrão ancorado no início, e com collation C ou o operator class <code>text_pattern_ops</code> (em bancos <code>pt_BR.UTF-8</code>, o B-tree comum é ignorado).</td></tr>
+        <tr><td><code>LIKE '%bar'</code>, <code>ILIKE '%bar%'</code></td><td><span class="tag no">não</span></td><td>Sem o começo da string não há onde entrar na árvore. Use GIN com <code>pg_trgm</code>.</td></tr>
+        <tr><td><code>a = 1 OR b = 2</code></td><td><span class="tag mid">às vezes</span></td><td>Um índice multicoluna em (a, b) não ajuda. Dois índices separados podem ser combinados com BitmapOr.</td></tr>
+        <tr><td><code>date(criado_em) = ...</code>, <code>id::text = ...</code></td><td><span class="tag no">não</span></td><td>Função ou conversão na coluna esconde o índice. Reescreva como faixa ou crie índice por expressão.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <article class="prose">
+<pre><code>-- prefixo em banco com collation UTF-8 (ex.: pt_BR.UTF-8)
+CREATE INDEX CONCURRENTLY clientes_nome_prefix ON clientes (nome text_pattern_ops);
+
+-- busca por trecho em qualquer posição (ILIKE '%ana%')
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX CONCURRENTLY clientes_nome_trgm ON clientes USING gin (nome gin_trgm_ops);</code></pre>
+
+    <h2>Outros tipos de índice</h2>
+  </article>
+  <div class="grid3 wide">
+    <div class="card"><h3>Hash</h3><p>Só igualdade (<code>=</code>). Desde o Postgres 10 é gravado no WAL e seguro contra quedas, mas não aceita <code>UNIQUE</code> nem multicoluna — raramente vence a B-tree, exceto em chaves muito longas.</p></div>
+    <div class="card"><h3>GIN</h3><p><em>Generalized Inverted Index</em> (índice invertido). Valores com vários itens: <code>jsonb</code>, arrays, busca textual, trigramas (<code>pg_trgm</code>). Para <code>jsonb</code> só com <code>@&gt;</code> (ou <code>@?</code>/<code>@@</code>), use <code>jsonb_path_ops</code>: 2× a 3× menor que o padrão <code>jsonb_ops</code>.</p></div>
+    <div class="card"><h3>GiST e SP-GiST</h3><p><em>Generalized Search Tree</em> (e sua variante particionada por espaço). Geometria (PostGIS), intervalos com <code>&amp;&amp;</code>, vizinho mais próximo, IPs e prefixos.</p></div>
+    <div class="card"><h3>BRIN</h3><p><em>Block Range Index</em> (índice de faixa de blocos). Guarda só <code>min</code> e <code>max</code> a cada grupo de páginas (padrão <code>pages_per_range = 128</code>). Centenas de vezes menor que B-tree em logs ordenados por data — desde que <code>pg_stats.correlation</code> esteja perto de 1 ou −1.</p></div>
+    <div class="card"><h3>B-tree</h3><p>O padrão de <code>CREATE INDEX</code>. Se você não sabe qual usar, é este.</p></div>
+    <div class="card"><h3>Extensões</h3><p><code>pgvector</code> (HNSW, IVFFlat) para busca por similaridade de embeddings.</p></div>
+  </div>
+
+  <article class="prose">
+<pre><code>-- GIN compacto para jsonb quando as buscas usam @&gt; (não suporta ?, ?|, ?&amp;)
+CREATE INDEX CONCURRENTLY eventos_dados_gin
+  ON eventos USING gin (dados jsonb_path_ops);
+
+-- BRIN minúsculo para séries temporais; confira correlation em pg_stats antes
+SELECT attname, correlation FROM pg_stats WHERE tablename = 'eventos';
+CREATE INDEX CONCURRENTLY eventos_criado_brin
+  ON eventos USING brin (criado_em) WITH (pages_per_range = 64);</code></pre>
+
+    <h2 id="concurrently">Em produção: sempre CONCURRENTLY</h2>
+    <p>Um <code>CREATE INDEX</code> comum pega lock <code>SHARE</code> na tabela durante toda a construção: <code>SELECT</code> continua rodando, mas todo <code>INSERT</code>, <code>UPDATE</code> e <code>DELETE</code> fica travado esperando. Numa tabela de dezenas de gigabytes, isso significa minutos fora do ar. Com <code>CONCURRENTLY</code>, o Postgres pega apenas <code>SHARE UPDATE EXCLUSIVE</code> e permite leituras e escritas normais em paralelo (veja a matriz na lição de <a href="./locks.html">locks e concorrência</a>).</p>
+    <p>O mesmo vale para remover e reconstruir índices — sem <code>CONCURRENTLY</code>, <code>DROP INDEX</code> e <code>REINDEX</code> pegam <code>ACCESS EXCLUSIVE</code> e travam até leituras:</p>
+<pre><code>CREATE INDEX CONCURRENTLY pedidos_cliente_idx ON pedidos (cliente_id);
+DROP INDEX CONCURRENTLY pedidos_antigo_idx;
+REINDEX INDEX CONCURRENTLY pedidos_cliente_idx;</code></pre>
+    <p>Três detalhes operacionais que você precisa conhecer antes de rodar em produção:</p>
+    <ul>
+      <li><strong>Não roda dentro de transação (<code>BEGIN ... COMMIT</code>)</strong>: o Postgres recusa com erro. Em ferramentas de migração (Flyway, Prisma, Rails, Knex, Goose), desabilite o bloco transacional naquela migração.</li>
+      <li><strong>Duas passagens e mais tempo</strong>: o banco varre a tabela duas vezes e espera transações abertas antes de concluir. Custa mais CPU e I/O, mas sem parar a aplicação.</li>
+      <li><strong>Se falhar no meio, deixa um índice <code>INVALID</code></strong>: se houver chave duplicada num <code>UNIQUE</code>, deadlock ou cancelamento, o índice fica marcado como inválido — o planejador ignora nas buscas, mas o Postgres continua pagando para mantê-lo nas escritas. Confira e limpe assim:</li>
+    </ul>
+<pre><code>-- listar índices inválidos
+SELECT relname AS indice
+FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+WHERE NOT i.indisvalid;
+
+-- corrigir: apagar ou recriar sem travar
+DROP INDEX CONCURRENTLY nome_do_indice_invalido;
+-- ou: REINDEX INDEX CONCURRENTLY nome_do_indice_invalido;</code></pre>
+
+    <h2>Como decidir quais índices criar</h2>
+    <p>Não existe receita genérica. O sucesso com índices envolve planejamento, investigação e manutenção:</p>
+    <ul>
+      <li><strong>Teste com dados reais.</strong> Dados de teste mostram quais índices os dados de teste precisam, e nada além disso.</li>
+      <li><strong>Teste com volume real.</strong> Em tabelas pequenas, tudo cabe em poucas páginas e o Seq Scan ganha sempre.</li>
+      <li><strong>Cuidado com dados sintéticos.</strong> Valores muito parecidos, totalmente aleatórios ou inseridos em ordem distorcem as estatísticas em relação à distribuição real.</li>
+      <li><strong>Se forçar o índice não faz o índice ser usado</strong> (<code>SET enable_seqscan = off</code>, só para testar), ou o planejador tem razão, ou as estimativas de custo não refletem a realidade. Meça o tempo com e sem o índice usando <a href="./explain.html"><code>EXPLAIN ANALYZE</code></a>.</li>
+      <li><strong>Use os dados no estado natural.</strong> Prefira consultas que filtram a coluna como ela está, em vez de depender de índices por expressão.</li>
+    </ul>
+  </article>
+
+  <style is:global>
+    .ddl{margin-bottom:var(--space-sm);background:var(--panel)}
+    .ctrls button{font-family:var(--mono);font-size:14px;font-weight:700}
+    .leaves{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-sm)}
+    .pg{background:var(--panel);border:1.5px solid var(--ink);border-radius:0;padding:var(--space-xs);position:relative}
+    .pg small{display:block;font-size:12px;color:var(--soft);margin-bottom:var(--space-2xs)}
+    .en{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:var(--space-2xs);padding:var(--space-2xs) var(--space-xs);border-radius:0;font-size:14.5px;margin-bottom:var(--space-3xs);transition:none}
+    .en span:first-child{color:var(--soft)}
+    .en.r{background:var(--f-peach)}
+    .en.m{background:var(--butter);font-weight:700}
+    .en.m span:first-child{color:var(--ink)}
+    .en.s{opacity:.42}
+    .verdict{margin-top:var(--space-sm);font-size:16px;background:var(--panel);border-radius:0;padding:var(--space-sm) var(--space-md);border:1px solid var(--line)}
+    .verdict b{font-family:var(--mono)}
+    .key{display:flex;flex-wrap:wrap;gap:var(--space-md);font-size:14px;color:var(--soft);margin-top:var(--space-xs)}
+    .key i{display:inline-block;width:14px;height:14px;border-radius:0;margin-right:var(--space-2xs);vertical-align:-2px}
+    .key .m{background:var(--butter)}.key .r{background:var(--f-peach);border:1px solid var(--coral)}.key .s{background:var(--panel);border:1px solid var(--line)}
+    @media(max-width:760px){.leaves{grid-template-columns:repeat(2,minmax(0,1fr))}.band [role=group]{flex-wrap:nowrap;overflow-x:auto;padding-bottom:var(--space-2xs)}.band [role=group] button{white-space:nowrap;flex:none}}
+  </style>
+  <script is:inline>
+  {
+    const data = [['Belém', 'Ana'], ['Belém', 'Caio'], ['Belém', 'Rita'], ['Curitiba', 'Bruno'], ['Curitiba', 'Lara'], ['Curitiba', 'Tiago'], ['Natal', 'Ana'], ['Natal', 'Davi'], ['Natal', 'Paula'], ['Porto Alegre', 'Ana'], ['Porto Alegre', 'Igor'], ['Porto Alegre', 'Marta'], ['Recife', 'Bia'], ['Recife', 'Joana'], ['Recife', 'Luís'], ['Recife', 'Mário'], ['Recife', 'Sofia'], ['São Paulo', 'Ana'], ['São Paulo', 'Hugo'], ['São Paulo', 'Vera']];
+    const cmp = (a, b) => a.localeCompare(b, 'pt-BR');
+    const Q = [
+      { read: (c) => c === 'Recife', match: (c) => c === 'Recife', plan: 'Index Scan', txt: 'O banco desce a árvore até o primeiro Recife e lê as entradas vizinhas até a cidade mudar. Leitura contínua, sem desperdício.' },
+      { read: (c, n) => c === 'Recife' && cmp(n, 'M') >= 0, match: (c, n) => c === 'Recife' && cmp(n, 'M') >= 0, plan: 'Index Scan', txt: 'Igualdade na primeira coluna e faixa na segunda: a árvore leva direto a Recife/M, e a leitura termina no fim de Recife. É o melhor caso de um índice multicoluna.' },
+      { read: () => true, match: (c, n) => n === 'Ana', plan: 'Seq Scan (provável)', txt: 'As Anas estão espalhadas, uma em cada cidade. O índice não ajuda a achar o começo, então o banco teria de ler o índice inteiro. O planejador costuma preferir ler a tabela. No PostgreSQL 18, com poucas cidades, o skip scan pode pular de cidade em cidade.' },
+      { read: (c) => cmp(c, 'Porto Alegre') >= 0, match: (c, n) => cmp(c, 'Porto Alegre') >= 0 && n === 'Ana', plan: 'Index Scan com filtro', txt: 'A faixa em cidade vem primeiro, então o banco lê tudo de Porto Alegre até o fim (11 entradas) para devolver 2. Com o índice em (nome, cidade), leria só as 2.' },
+    ];
+    const lv = document.getElementById('lv'), vd = document.getElementById('vd');
+    const btns = [...document.querySelectorAll('[data-q]')];
+    function show(i) {
+      const q = Q[i];
+      btns.forEach((b, j) => b.setAttribute('aria-pressed', j === i));
+      let read = 0, ret = 0;
+      const cls = data.map(([c, n]) => { const m = q.match(c, n), r = q.read(c, n); if (r) read++; if (m) ret++; return m ? 'm' : r ? 'r' : 's'; });
+      lv.innerHTML = [0, 1, 2, 3].map((p) => `<div class="pg"><small>folha ${p + 1}</small>${data.slice(p * 5, p * 5 + 5).map(([c, n], j) => `<div class="en ${cls[p * 5 + j]}"><span>${c}</span><span>${n}</span></div>`).join('')}</div>`).join('');
+      vd.innerHTML = `<b>${q.plan}</b> · ${read} entradas lidas, ${ret} devolvidas. ${q.txt}`;
+    }
+    btns.forEach((b, i) => b.addEventListener('click', () => show(i)));
+    show(0);
+  }
+  </script>
+</Base>

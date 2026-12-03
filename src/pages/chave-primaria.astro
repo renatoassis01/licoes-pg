@@ -1,0 +1,290 @@
+---
+import Base from '../layouts/Base.astro';
+---
+<Base slug="chave-primaria" titulo="Sequencial ou UUID" lede="As mesmas inserções em três índices: chave sequencial, UUIDv7 (ordenado por tempo) e UUIDv4 (aleatório). Veja quantas páginas diferentes cada um precisa tocar." fontesUsadas={['planetscale', 'savepoint', 'interdb', 'pgIndexes']}>
+  <section class="band peach wide" aria-label="Comparação de inserções">
+    <div class="ctrls">
+      <button id="one" class="pri">Inserir 1 linha</button>
+      <button id="ten">Inserir 10</button>
+      <button id="play" aria-pressed="false">Reproduzir</button>
+      <button id="rst">Recomeçar</button>
+    </div>
+    <div class="pair">
+      <figure>
+        <figcaption><b>bigint identity</b>: cada chave é a maior até agora</figcaption>
+        <div class="scroll tree" id="ba" tabindex="0" aria-label="Árvore com chave sequencial; use as setas para rolar"><svg id="sa" role="img" aria-label="Índice com chave sequencial"></svg></div>
+      </figure>
+      <figure>
+        <figcaption><b>UUIDv7</b>: tempo nos 2 primeiros dígitos + aleatório no fim — cai sempre na folha da direita</figcaption>
+        <div class="scroll tree" id="bc" tabindex="0" aria-label="Árvore com UUIDv7 ordenado por tempo; use as setas para rolar"><svg id="sc" role="img" aria-label="Índice com UUIDv7"></svg></div>
+      </figure>
+      <figure>
+        <figcaption><b>UUIDv4</b>: tudo aleatório — cada chave cai num lugar qualquer</figcaption>
+        <div class="scroll tree" id="bb" tabindex="0" aria-label="Árvore com chave aleatória; use as setas para rolar"><svg id="sb" role="img" aria-label="Índice com chave aleatória"></svg></div>
+      </figure>
+    </div>
+    <div class="cmp" id="cmp"></div>
+    <p class="small">Os UUIDs aparecem com 3 dígitos hexadecimais para caber no desenho (no UUIDv7, os 2 primeiros avançam com o tempo e o último é aleatório). Todas as árvores usam 4 chaves por página para isolar o efeito da ordenação; em disco, um <code>uuid</code> tem 16 bytes (o dobro de um <code>bigint</code>). Verde: páginas tocadas na última inserção; borda vermelha: páginas recém-criadas por divisão.</p>
+  </section>
+
+  <article class="prose">
+    <h2>A chave primária também é um índice</h2>
+    <p>Toda <code>PRIMARY KEY</code> cria um índice B-tree único. Cada <code>INSERT</code> desce essa árvore até a folha onde a chave nova se encaixa. A pergunta é: <strong>qual folha?</strong></p>
+    <ul>
+      <li><strong>Chave sequencial</strong> (<code>bigint GENERATED ALWAYS AS IDENTITY</code>, <code>bigserial</code>): a chave nova é sempre a maior. A descida segue sempre o caminho da direita e termina sempre na mesma folha, que está quente no cache. Quando ela enche, o Postgres deixa a página antiga cheia e abre uma nova.</li>
+      <li><strong>UUIDv7</strong>: começa com o carimbo de tempo em milissegundos e só depois traz bits aleatórios. Na árvore acima, repare que ela se comporta igual à chave sequencial: sempre entra pela direita, mantém as folhas cheias e evita divisões no meio.</li>
+      <li><strong>UUIDv4</strong>: 122 bits aleatórios. Cada inserção cai numa folha diferente, imprevisível. Com o tempo, o conjunto de páginas “em uso” é o índice inteiro, e as divisões no meio deixam as folhas pela metade.</li>
+    </ul>
+    <p>Rode a simulação por umas 40 inserções e compare os números: o índice aleatório toca muito mais páginas diferentes, divide mais e fica com folhas menos cheias, ou seja, maior em disco para os mesmos dados.</p>
+
+    <h2>Por que isso custa caro de verdade</h2>
+    <ul>
+      <li><strong>Cache</strong>: enquanto o índice inteiro cabe na memória, tudo bem. Quando passa do tamanho de <code>shared_buffers</code> e do cache do sistema operacional, cada inserção aleatória pode virar uma leitura de disco.</li>
+      <li><strong>WAL</strong> (<em>Write-Ahead Log</em>, o diário de alterações gravado antes das páginas em disco): depois de cada checkpoint, a primeira alteração de uma página grava a página inteira no WAL (<em>full page write</em>). Tocar mil páginas diferentes gera muito mais WAL do que tocar sempre a mesma, o que pesa na replicação e no backup.</li>
+      <li><strong>Tamanho</strong>: um UUID tem 16 bytes, o dobro de um <code>bigint</code>. Menos chaves por página significa mais páginas e, em tabelas grandes, mais um nível na árvore. E toda chave estrangeira que aponta para essa tabela também carrega 16 bytes.</li>
+      <li><strong>Consultas por tempo</strong>: “os últimos 50 pedidos” com chave sequencial são folhas vizinhas. Com UUIDv4 são 50 lugares espalhados pelo índice.</li>
+    </ul>
+    <div class="note"><strong>Diferença para o MySQL (índice clusterizado vs. heap)</strong>No InnoDB (o caso do artigo da PlanetScale), a tabela inteira <em>é</em> a B+tree da chave primária (índice clusterizado): as folhas guardam a linha inteira, e todo índice secundário guarda a <strong>chave primária</strong> nas folhas — logo um UUID aleatório espalha as próprias linhas, incha todos os índices secundários e obriga buscas por índice secundário a fazer duas descidas de árvore. No Postgres, a tabela é um heap sem ordem e todos os índices (inclusive a PK) apontam direto para o <code>ctid</code> (6 bytes): o tamanho da PK não incha outros índices da mesma tabela, mas ainda pesa na própria PK e em toda chave estrangeira que aponta para ela.</div>
+
+    <h2>Quanto custa em números (e nunca guarde UUID em texto)</h2>
+    <p>Um erro ainda pior do que usar UUIDv4 sem precisar é guardar o UUID como <code>varchar</code> ou <code>char(36)</code>. O tipo nativo <code>uuid</code> do Postgres ocupa 16 bytes em binário, valida o formato automaticamente e dispensa regras de <em>collation</em>. Em texto, passa de 37 bytes por linha e explode o índice.</p>
+    <p>No benchmark do blog <em>Savepoint</em> (inserindo <strong>1 milhão de linhas</strong> no PostgreSQL), a diferença aparece no disco e no relógio:</p>
+  </article>
+
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Tipo da chave primária (B-tree)</th><th class="num">Tabela</th><th class="num">Índice da PK</th><th class="num">Carga de 1M linhas</th></tr></thead>
+      <tbody>
+        <tr><td><code>integer</code> sequencial</td><td class="num">35 MB</td><td class="num">21 MB</td><td class="num"><strong>11,1 s</strong></td></tr>
+        <tr><td><code>uuid</code> nativo (16 bytes)</td><td class="num">42 MB</td><td class="num">39 MB</td><td class="num">58,8 s (~5×)</td></tr>
+        <tr><td><code>varchar</code> com UUID</td><td class="num">65 MB</td><td class="num">74 MB</td><td class="num">75,5 s (~7×)</td></tr>
+        <tr><td><code>char(36)</code> com UUID</td><td class="num">65 MB</td><td class="num">73 MB</td><td class="num">77,0 s (~7×)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <article class="prose">
+
+    <h2>Alternativas ao UUIDv4: IDs ordenados por tempo</h2>
+    <p>O problema do UUIDv4 não é ser um identificador distribuído — é ser <strong>totalmente aleatório nos primeiros bits</strong>, que são os bits que a B-tree compara primeiro para decidir para qual folha descer. A solução usada por quase todas as alternativas modernas é a mesma: <strong>colocar o carimbo de tempo (<em>timestamp</em>) no começo do ID</strong> e deixar a aleatoriedade (ou o ID da máquina) só no final.</p>
+  </article>
+
+  <div class="wide bitbox" aria-label="Anatomia de bits: UUIDv4, UUIDv7/ULID e Snowflake">
+    <div class="brow">
+      <b>UUIDv4</b>
+      <div class="bits"><span class="brnd" style="flex:128">122 bits aleatórios (+ 6 de versão/variante) → cai em qualquer folha</span></div>
+      <small>16 bytes (<code>uuid</code>)</small>
+    </div>
+    <div class="brow">
+      <b>UUIDv7 / ULID</b>
+      <div class="bits"><span class="bts" style="flex:48">48 bits tempo (ms)</span><span class="brnd" style="flex:80">74–80 bits aleatórios → sempre na folha da direita</span></div>
+      <small>16 bytes (<code>uuid</code>)</small>
+    </div>
+    <div class="brow">
+      <b>Snowflake</b>
+      <div class="bits"><span class="bts" style="flex:41">41 bits tempo</span><span class="bmid" style="flex:10">nó</span><span class="bseq" style="flex:13">seq</span><span class="bpad" style="flex:64">metade do tamanho</span></div>
+      <small>8 bytes (<code>bigint</code>)</small>
+    </div>
+  </div>
+
+  <article class="prose">
+    <p>Como o tempo só anda para frente, os valores novos são sempre maiores que os antigos e caem na <strong>folha mais à direita</strong> da árvore — devolvendo a localidade de cache, menos WAL e folhas cheias de uma chave sequencial, sem precisar consultar o banco antes de gerar o ID.</p>
+    <p>As principais implementações que você vai encontrar no mercado:</p>
+  </article>
+
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Implementação</th><th>Tamanho / tipo no Postgres</th><th>Como funciona</th><th>Quando usar (e pegadinhas)</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><b>UUIDv7</b><br><small>(RFC 9562)</small></td>
+          <td>128 bits<br><code>uuid</code> (16 B)</td>
+          <td>48 bits de timestamp Unix em milissegundos + 74 bits aleatórios (ou contador sub-ms).</td>
+          <td><strong>Padrão recomendado</strong> quando você quer tipo <code>uuid</code>. Nativo no PostgreSQL 18 (<code>uuidv7()</code> e <code>uuid_extract_timestamp()</code>); em versões anteriores (PG 13–17), use a extensão <code>pg_uuidv7</code> (<code>uuid_generate_v7()</code> e <code>uuid_v7_to_timestamptz()</code>) ou gere na aplicação.</td>
+        </tr>
+        <tr>
+          <td><b>ULID</b><br><small>(Universally Unique Lexicographically Sortable ID)</small></td>
+          <td>128 bits<br><code>uuid</code> (16 B) ou <code>text</code> (26 chars)</td>
+          <td>48 bits de timestamp em ms + 80 bits aleatórios; representação textual curta em Base32 sem hífens (<code>01J9Z...</code>).</td>
+          <td>Ótimo para URLs legíveis e sistemas que já o adotam. <strong>Dica:</strong> no Postgres, converta e grave na coluna nativa <code>uuid</code> (16 B) — ou use a extensão <code>pgx_ulid</code> — em vez de <code>text</code>.</td>
+        </tr>
+        <tr>
+          <td><b>Snowflake ID</b><br><small>(Twitter/X, Discord)</small></td>
+          <td>64 bits<br><code>bigint</code> (8 B)</td>
+          <td>41 bits de timestamp + 10 bits de ID do servidor/worker + 12 bits de contador por milissegundo.</td>
+          <td><strong>O mais rápido e compacto</strong> entre os distribuídos (metade de um UUID na PK e em todas as FKs). Pode ser gerado na aplicação ou direto no Postgres via extensão <code>snowflake</code> (pgEdge, com <code>snowflake.nextval()</code>). Exige ID único por nó e atenção a atrasos de relógio (<em>clock skew</em>).</td>
+        </tr>
+        <tr>
+          <td><b>UUIDv6</b><br><small>(RFC 9562)</small></td>
+          <td>128 bits<br><code>uuid</code> (16 B)</td>
+          <td>Reordena os bits de tempo do antigo UUIDv1 para que os mais significativos venham primeiro.</td>
+          <td>Existe para <strong>migração de sistemas legados</strong> que já usavam UUIDv1. Para projetos novos, prefira UUIDv7.</td>
+        </tr>
+        <tr>
+          <td><b>KSUID</b><br><small>(Segment)</small></td>
+          <td>160 bits<br><code>bytea</code> (20 B) ou <code>text</code> (27 chars)</td>
+          <td>32 bits de timestamp (segundos) + 128 bits aleatórios.</td>
+          <td>Não cabe no tipo nativo <code>uuid</code> (128 bits). Hoje raramente compensa frente a UUIDv7 ou ULID no Postgres.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <article class="prose">
+    <div class="note warn"><strong>O que NÃO resolve o problema na B-tree</strong><strong>UUIDv1</strong> tem timestamp, mas coloca os bits que mudam mais rápido <em>no início</em> — logo não ordena na árvore (e ainda expõe o endereço MAC da máquina). <strong>NanoID</strong> e <strong>CUID2</strong> são ótimos como identificadores curtos/seguros em URLs, mas são aleatórios e fragmentam a B-tree igual ao UUIDv4 (e ainda ocupam espaço de texto).</div>
+
+    <div class="note"><strong>Atenção à privacidade do timestamp</strong>Todo ID ordenado por tempo (UUIDv7, ULID, Snowflake) permite descobrir a <em>data e hora exatas</em> em que o registro foi criado apenas olhando o valor. Se isso for sensível na sua API pública, use <code>bigint</code> ou <code>uuidv7</code> internamente e exponha um <code>UUIDv4</code> (ou NanoID) como identificador público.</div>
+
+<pre><code>-- 1. interno e compacto (padrão para a maioria dos sistemas)
+CREATE TABLE pedidos (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  criado_em  timestamptz NOT NULL DEFAULT now()
+);
+
+-- 2. UUIDv7 nativo (PostgreSQL 18+)
+CREATE TABLE eventos (
+  id  uuid PRIMARY KEY DEFAULT uuidv7()
+);
+SELECT uuid_extract_timestamp(id) FROM eventos LIMIT 5;
+
+-- 2b. UUIDv7 em versões anteriores (PG 13–17) via extensão pg_uuidv7
+CREATE EXTENSION pg_uuidv7;
+CREATE TABLE eventos_legado (
+  id  uuid PRIMARY KEY DEFAULT uuid_generate_v7()
+);
+SELECT uuid_v7_to_timestamptz(id) FROM eventos_legado LIMIT 5;
+
+-- 3. Snowflake em 8 bytes direto no Postgres (extensão pgEdge/snowflake)
+CREATE EXTENSION snowflake;
+ALTER SYSTEM SET snowflake.node = 1;  -- número único por servidor (1..1023)
+SELECT pg_reload_conf();
+
+CREATE SEQUENCE mensagens_id_seq;
+CREATE TABLE mensagens (
+  id  bigint PRIMARY KEY DEFAULT snowflake.nextval('mensagens_id_seq'::regclass)
+);</code></pre>
+
+    <h2>Por que times escolhem UUID (e o padrão híbrido)</h2>
+    <p>Mesmo custando mais espaço que <code>bigint</code>, existe um motivo real para não expor chaves sequenciais em URLs e APIs: qualquer pessoa descobre quantos pedidos você tem (<code>/pedidos/1042</code>) e consegue enumerar registros vizinhos se falhar uma checagem de permissão. Quando a tabela tem muitas chaves estrangeiras apontando para ela, um padrão comum é o <strong>híbrido</strong>:</p>
+<pre><code>CREATE TABLE usuarios (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,  -- usado em FKs e JOINs
+  public_id  uuid NOT NULL UNIQUE DEFAULT uuidv7(),            -- exposto na API e URLs
+  email      text NOT NULL
+);</code></pre>
+    <p>Você mantém as FKs em 8 bytes e os JOINs compactos por dentro, e expõe apenas o <code>public_id</code> fora do banco. Em sistemas menores ou distribuídos (onde o ID nasce fora do Postgres), usar <code>uuidv7()</code> direto como <code>PRIMARY KEY</code> simplifica bastante sem sofrer o custo do UUIDv4.</p>
+
+    <h2>Quatro regras práticas para chaves primárias</h2>
+    <ul>
+      <li><strong>Comece com <code>bigint</code>, não <code>integer</code>.</strong> Um <code>integer</code> (4 bytes) estoura em 2,14 bilhões. Parece infinito até uma tabela de eventos, logs ou pedidos com muitos rollbacks bater no teto — e migrar uma PK de <code>int</code> para <code>bigint</code> numa tabela gigante em produção é uma cirurgia dolorosa. <code>bigint</code> (8 bytes) vai até 9 quintilhões.</li>
+      <li><strong>Prefira <code>GENERATED ALWAYS AS IDENTITY</code> a <code>SERIAL</code>/<code>BIGSERIAL</code>.</strong> Introduzido no PostgreSQL 10 seguindo o padrão SQL, tem permissões mais limpas na <em>sequence</em> interna, funciona melhor com <code>CREATE TABLE ... LIKE</code> e impede sobrescrita acidental do ID sem <code>OVERRIDING SYSTEM VALUE</code>.</li>
+      <li><strong>Sequências têm “buracos” (<em>gaps</em>) de propósito.</strong> Se uma transação pega o ID 42 e faz <code>ROLLBACK</code>, o 42 nunca volta — exatamente para que <code>nextval()</code> não trave inserções concorrentes numa fila. Nunca use <code>IDENTITY</code>/<code>SERIAL</code> quando a lei exige numeração contínua sem furos (como número de nota fiscal).</li>
+      <li><strong>Chave artificial como PK, chave natural com <code>UNIQUE</code>.</strong> Dados do negócio (CPF, e-mail, CNPJ, SKU) mudam com o tempo ou com a lei, engordam chaves estrangeiras e vazam informação sensível. Use uma chave artificial estável como <code>PRIMARY KEY</code> e garanta a regra de negócio com <code>UNIQUE</code> na coluna natural.</li>
+    </ul>
+
+    <h2>A mesma lógica vale para qualquer coluna</h2>
+    <p>Não é só a chave primária. Um índice em <code>criado_em</code> se comporta como sequencial, porque o tempo só anda para frente. Um índice em <code>email</code> se comporta como aleatório, porque as pessoas não se cadastram em ordem alfabética. Isso não quer dizer que não se deve indexar e-mail. Quer dizer que índices assim custam mais por inserção, e vale lembrar disso quando a tabela recebe muitas escritas.</p>
+  </article>
+
+  <style is:global>
+    .pair{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-md)}
+    .pair figure{margin:0}
+    figcaption{font-size:15px;margin-bottom:var(--space-xs)}
+    .tree{background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-xs);min-height:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+    .tree::-webkit-scrollbar{display:none}
+    .tree{cursor:grab;touch-action:pan-y}
+    .tree.drag{cursor:grabbing;user-select:none}
+    .tree.more-r{mask-image:linear-gradient(to right,var(--ink) calc(100% - 64px),transparent)}
+    .tree.more-l{mask-image:linear-gradient(to left,var(--ink) calc(100% - 64px),transparent)}
+    .tree.more-l.more-r{mask-image:linear-gradient(to right,transparent,var(--ink) 64px,var(--ink) calc(100% - 64px),transparent)}
+    .hint{font-size:14px;color:var(--soft);margin:var(--space-2xs) 0 0}
+    .tree svg{display:block;max-width:none}
+    .cmp{display:grid;gap:var(--space-xs);margin:var(--space-md) 0 var(--space-xs)}
+    .crow{display:grid;grid-template-columns:15em minmax(0,1fr);gap:var(--space-sm);align-items:center;font-size:15px}
+    .bars{display:grid;gap:var(--space-2xs)}
+    .b{display:grid;grid-template-columns:minmax(0,1fr) 6.5em;gap:var(--space-xs);align-items:center}
+    .b i{display:block;height:16px;border-radius:0;min-width:4px}
+    .b.s i{background:var(--mint)}.b.v7 i{background:var(--ink)}.b.r i{background:var(--coral)}
+    .b span{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:14px}
+    .small{font-size:14px;color:var(--soft);margin:var(--space-2xs) 0 0}
+    .bitbox{display:grid;gap:var(--space-xs);margin:0 0 var(--space-lg);padding:var(--space-md);background:var(--panel);border:var(--rule-bar) solid var(--color-rule)}
+    .brow{display:grid;grid-template-columns:8.5em minmax(0,1fr) 9.5em;gap:var(--space-sm);align-items:center;font-size:14px}
+    .brow small{color:var(--soft);font-size:13px;text-align:right}
+    .bits{display:flex;gap:2px;min-height:34px}
+    .bits span{display:flex;align-items:center;justify-content:center;padding:var(--space-3xs) var(--space-xs);font-size:12.5px;font-weight:700;border:1.5px solid var(--ink);line-height:1.2;text-align:center}
+    .bits .bts{background:var(--f-mint);border-color:var(--mint)}
+    .bits .brnd{background:var(--f-peach);border-color:var(--coral)}
+    .bits .bmid{background:var(--f-butter)}
+    .bits .bseq{background:var(--f-blue)}
+    .bits .bpad{background:none;border:1.5px dashed var(--line);color:var(--soft);font-weight:400}
+    @media(max-width:760px){.pair{grid-template-columns:minmax(0,1fr)}.crow,.brow{grid-template-columns:minmax(0,1fr)}.brow small{text-align:left}}
+  </style>
+  <script is:inline src="./btree.js"></script>
+  <script is:inline>
+  {
+    const $ = (id) => document.getElementById(id);
+    const hex = (k) => k.toString(16).padStart(3, '0');
+    let A, B, C, seq, hist, timer = null, lastA, lastB, lastC;
+    function rk() { let k; do { k = Math.floor(Math.random() * 4096); } while (B.search(k).found); return k; }
+    function v7(t) { return (t << 4) | Math.floor(Math.random() * 16); }
+    function reset() {
+      stop();
+      A = new BT.Tree(4, true); B = new BT.Tree(4, true); C = new BT.Tree(4, true); seq = 0; hist = { a: [], b: [], c: [] };
+      for (let i = 0; i < 16; i++) { const t = ++seq; A.insert(t); C.insert(v7(t)); B.insert(rk()); }
+      A.splits = 0; B.splits = 0; C.splits = 0;
+      lastA = { hl: new Set(), hit: null }; lastB = { hl: new Set(), hit: null }; lastC = { hl: new Set(), hit: null };
+      render();
+    }
+    function step() {
+      const ka = ++seq, kc = v7(ka), kb = rk();
+      const ra = A.insert(ka), rc = C.insert(kc), rb = B.insert(kb);
+      hist.a.push(new Set([...ra.touched].map((n) => n.id)));
+      hist.c.push(new Set([...rc.touched].map((n) => n.id)));
+      hist.b.push(new Set([...rb.touched].map((n) => n.id)));
+      hist.a = hist.a.slice(-10); hist.c = hist.c.slice(-10); hist.b = hist.b.slice(-10);
+      lastA = { hl: new Set(A.path(ka)), hit: ka, fresh: ra.created };
+      lastC = { hl: new Set(C.path(kc)), hit: kc, fresh: rc.created };
+      lastB = { hl: new Set(B.path(kb)), hit: kb, fresh: rb.created };
+    }
+    const uniq = (h) => new Set(h.flatMap((s) => [...s])).size;
+    function render() {
+      BT.draw($('sa'), A, { ...lastA, minScale: 0.7 });
+      BT.draw($('sc'), C, { ...lastC, fmt: hex, minScale: 0.7 });
+      BT.draw($('sb'), B, { ...lastB, fmt: hex, minScale: 0.7 });
+      edges();
+      const rows = [
+        ['Páginas diferentes tocadas nas últimas 10 inserções', uniq(hist.a), uniq(hist.c), uniq(hist.b), ''],
+        ['Divisões de página desde o início', A.splits, C.splits, B.splits, ''],
+        ['Ocupação média das folhas', Math.round(A.fill() * 100), Math.round(C.fill() * 100), Math.round(B.fill() * 100), '%'],
+        ['Páginas no índice', A.levels().flat().length, C.levels().flat().length, B.levels().flat().length, ''],
+      ];
+      $('cmp').innerHTML = rows.map(([n, a, c, b, u]) => {
+        const mx = Math.max(a, c, b, 1);
+        return `<div class="crow"><span>${n}</span><div class="bars"><div class="b s"><i style="width:${(a / mx) * 100}%"></i><span>${a}${u} bigint</span></div><div class="b v7"><i style="width:${(c / mx) * 100}%"></i><span>${c}${u} uuidv7</span></div><div class="b r"><i style="width:${(b / mx) * 100}%"></i><span>${b}${u} uuidv4</span></div></div></div>`;
+      }).join('');
+    }
+    function stop() { clearInterval(timer); timer = null; $('play').setAttribute('aria-pressed', 'false'); $('play').textContent = 'Reproduzir'; }
+    $('one').addEventListener('click', () => { step(); render(); });
+    $('ten').addEventListener('click', () => { for (let i = 0; i < 10; i++) step(); render(); });
+    $('play').addEventListener('click', () => {
+      if (timer) return stop();
+      $('play').setAttribute('aria-pressed', 'true'); $('play').textContent = 'Pausar';
+      timer = setInterval(() => { step(); render(); if (seq > 160) stop(); }, 1200);
+    });
+    $('rst').addEventListener('click', reset);
+    // arrastar para rolar, e a borda esmaece do lado em que ainda há árvore
+    const boxes = [$('ba'), $('bc'), $('bb')];
+    function edges() { boxes.forEach((b) => { b.classList.toggle('more-l', b.scrollLeft > 2); b.classList.toggle('more-r', b.scrollLeft + b.clientWidth < b.scrollWidth - 2); }); }
+    boxes.forEach((b) => {
+      b.addEventListener('scroll', edges, { passive: true });
+      let x0 = null, s0 = 0;
+      b.addEventListener('pointerdown', (e) => { if (e.pointerType !== 'mouse') return; x0 = e.clientX; s0 = b.scrollLeft; b.classList.add('drag'); b.setPointerCapture(e.pointerId); });
+      b.addEventListener('pointermove', (e) => { if (x0 === null) return; b.scrollLeft = s0 - (e.clientX - x0); });
+      const end = () => { x0 = null; b.classList.remove('drag'); };
+      b.addEventListener('pointerup', end); b.addEventListener('pointercancel', end);
+    });
+    let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(render, 150); });
+    reset();
+    for (let i = 0; i < 20; i++) step(); render(); // abre no meio do uso
+  }
+  </script>
+</Base>

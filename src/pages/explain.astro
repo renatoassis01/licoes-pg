@@ -1,0 +1,208 @@
+---
+import Base from '../layouts/Base.astro';
+
+// Saída de exemplo (valores plausíveis, coerentes com a fórmula de custo abaixo).
+const plano = [
+  { t: 'Hash Join  (cost=32.50..2215.10 rows=980 width=72) (actual time=0.412..12.880 rows=1012 loops=1)', d: 0, k: 'join' },
+  { t: 'Hash Cond: (p.cliente_id = c.id)', d: 1, k: 'cond' },
+  { t: '->  Seq Scan on pedidos p  (cost=0.00..2168.00 rows=980 width=40) (actual time=0.011..11.902 rows=1012 loops=1)', d: 1, k: 'seq' },
+  { t: 'Filter: (status = \'pendente\'::text)', d: 3, k: 'filter' },
+  { t: 'Rows Removed by Filter: 98988', d: 3, k: 'removed' },
+  { t: '->  Hash  (cost=20.00..20.00 rows=1000 width=32) (actual time=0.391..0.392 rows=1000 loops=1)', d: 1, k: 'hash' },
+  { t: 'Buckets: 1024  Batches: 1  Memory Usage: 72kB', d: 3, k: 'mem' },
+  { t: '->  Seq Scan on clientes c  (cost=0.00..20.00 rows=1000 width=32) (actual time=0.004..0.150 rows=1000 loops=1)', d: 2, k: 'seq2' },
+  { t: 'Planning Time: 0.210 ms', d: 0, k: 'plan' },
+  { t: 'Execution Time: 13.104 ms', d: 0, k: 'exec' },
+];
+---
+<Base slug="explain" titulo="Lendo um EXPLAIN" lede="O planejador estima o custo de cada caminho possível e escolhe o mais barato. Clique em cada linha do plano para entender o que ela diz, depois refaça a conta do custo." fontesUsadas={['notion', 'pgExplain', 'hussein', 'luke']}>
+  <section class="band blue wide" aria-label="Plano de execução interativo">
+<pre class="q"><code>EXPLAIN ANALYZE
+SELECT p.*, c.nome
+FROM pedidos p JOIN clientes c ON c.id = p.cliente_id
+WHERE p.status = 'pendente';</code></pre>
+    <div class="planbox">
+      <ol class="plan" id="pl">
+        {plano.map((l, i) => <li><button data-i={i} style={`padding-left:${12 + l.d * 22}px`} aria-pressed={i === 2 ? 'true' : 'false'}>{l.t}</button></li>)}
+      </ol>
+      <aside class="explain" id="ex" aria-live="polite"></aside>
+    </div>
+    <p class="small">Saída de exemplo: tabela <code>pedidos</code> com 100 mil linhas em 918 páginas, <code>clientes</code> com mil linhas em 10 páginas.</p>
+  </section>
+
+  <article class="prose">
+    <h2>Lendo de baixo para cima</h2>
+    <p>Um plano é uma árvore de nós. Os nós mais fundos (mais indentados) são varreduras: leem linhas cruas das tabelas. Cada nó acima recebe as linhas dos filhos e faz alguma coisa com elas: filtra, junta, ordena, agrega. O custo de um nó inclui o custo de todos os nós abaixo dele. Leia de dentro para fora, de baixo para cima.</p>
+    <p>Cada nó mostra cinco números de estimativa e, com <code>ANALYZE</code>, os valores reais:</p>
+    <ul>
+      <li><strong>Custo de inicialização</strong> (o primeiro número de <code>cost</code>): o trabalho antes da primeira linha sair, como montar a tabela hash ou ordenar.</li>
+      <li><strong>Custo total</strong>: o trabalho para devolver todas as linhas. É o que o planejador compara, exceto quando há <code>LIMIT</code> ou <code>EXISTS</code>, em que o custo inicial pesa mais.</li>
+      <li><strong>rows</strong>: quantas linhas o nó deve devolver.</li>
+      <li><strong>width</strong>: tamanho médio de cada linha em bytes.</li>
+      <li><strong>loops</strong>: quantas vezes o nó executou. Tempo e linhas reais são <em>por loop</em>: multiplique.</li>
+    </ul>
+    <div class="note"><strong>O primeiro sinal de problema</strong>Compare <code>rows</code> estimado com <code>rows</code> real. Se o planejador esperava 10 linhas e vieram 100 mil, ele escolheu o plano com informação errada. Rode <code>ANALYZE nome_da_tabela</code> para atualizar as estatísticas antes de qualquer outra coisa.</div>
+
+    <h2>Uma abordagem baseada em custo</h2>
+    <p>O custo não é tempo em milissegundos. É uma unidade arbitrária, em que ler uma página em sequência vale 1. Os pesos vêm de configurações que você pode consultar com <code>SHOW</code>:</p>
+  </article>
+
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Parâmetro</th><th class="num">Padrão</th><th>O que pesa</th></tr></thead>
+      <tbody>
+        <tr><td><code>seq_page_cost</code></td><td class="num">1.0</td><td>Ler uma página do disco em sequência.</td></tr>
+        <tr><td><code>random_page_cost</code></td><td class="num">4.0</td><td>Ler uma página fora de ordem (o que um índice faz). Em SSD, costuma-se baixar para 1.1.</td></tr>
+        <tr><td><code>cpu_tuple_cost</code></td><td class="num">0.01</td><td>Processar cada linha.</td></tr>
+        <tr><td><code>cpu_index_tuple_cost</code></td><td class="num">0.005</td><td>Processar cada entrada de índice.</td></tr>
+        <tr><td><code>cpu_operator_cost</code></td><td class="num">0.0025</td><td>Avaliar cada operador ou função, como o <code>=</code> do WHERE.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="card calc wide" aria-label="Calculadora de custo de Seq Scan">
+    <h3>Refaça a conta do Seq Scan</h3>
+    <div class="cgrid">
+      <label>Páginas (<code>relpages</code>)<input id="c-pg" type="number" value="918" min="1" /></label>
+      <label>Linhas (<code>reltuples</code>)<input id="c-rw" type="number" value="100000" min="1" /></label>
+      <label>seq_page_cost<input id="c-sp" type="number" value="1" step="0.1" min="0" /></label>
+      <label>cpu_tuple_cost<input id="c-ct" type="number" value="0.01" step="0.005" min="0" /></label>
+      <label>cpu_operator_cost<input id="c-co" type="number" value="0.0025" step="0.0005" min="0" /></label>
+      <label class="chk"><input id="c-wh" type="checkbox" checked /> tem WHERE com um operador</label>
+    </div>
+    <div class="sum" id="c-out" aria-live="polite"></div>
+<pre><code>SELECT relpages, reltuples FROM pg_class WHERE relname = 'pedidos';</code></pre>
+  </section>
+
+  <article class="prose">
+    <h2>Os tipos de varredura</h2>
+  </article>
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Nó</th><th>O que faz</th><th>Ganha quando</th></tr></thead>
+      <tbody>
+        <tr><td><b>Seq Scan</b></td><td>Lê todas as páginas da tabela em ordem e filtra linha a linha. Pode ser paralelo (<em>Parallel Seq Scan</em>).</td><td>A consulta devolve uma parte grande da tabela, ou a tabela é pequena.</td></tr>
+        <tr><td><b>Index Scan</b></td><td>Desce o índice e, para cada entrada, busca a linha no heap.</td><td>Poucas linhas, ou quando a ordem do índice evita um Sort.</td></tr>
+        <tr><td><b>Index Only Scan</b></td><td>Responde só com o índice, sem ir ao heap, se a página estiver marcada como visível no <em>visibility map</em>.</td><td>Todas as colunas pedidas estão no índice (inclusive via INCLUDE) e o VACUUM está em dia.</td></tr>
+        <tr><td><b>Bitmap Index Scan + Bitmap Heap Scan</b></td><td>Lê o índice e monta um mapa de páginas; depois lê essas páginas em ordem física. Combina índices com BitmapAnd e BitmapOr.</td><td>Um número médio de linhas, ou condições com OR em colunas indexadas separadamente.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="card sel wide" aria-label="Seletividade e tipo de varredura">
+    <h3>Qual varredura tende a ganhar</h3>
+    <label for="s-pct">Fração da tabela que a consulta devolve: <b id="s-v"></b></label>
+    <input id="s-pct" type="range" min="0" max="100" value="18" />
+    <div class="strip">
+      <div class="z" style="flex:10"><span>Index</span></div>
+      <div class="z" style="flex:21.6"><span>Bitmap</span></div>
+      <div class="z" style="flex:68.4"><span>Seq Scan</span></div>
+      <i id="s-m"></i>
+    </div>
+    <p class="small" id="s-t"></p>
+    <p class="small">Regra prática, não limite fixo: as fronteiras mudam com <code>random_page_cost</code>, cache e com o quanto a ordem física da tabela acompanha a coluna (a <code>correlation</code> em <code>pg_stats</code>). A faixa aqui está em escala raiz quadrada para dar espaço aos valores pequenos.</p>
+  </section>
+
+  <article class="prose">
+    <h2>Os três algoritmos de JOIN</h2>
+    <p>O plano no topo desta lição usa um <strong>Hash Join</strong>, mas o planejador escolhe entre três algoritmos de junção conforme o tamanho dos lados, a existência de índices e a ordenação:</p>
+  </article>
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Algoritmo</th><th>Como funciona</th><th>Quando brilha (e quando dói)</th></tr></thead>
+      <tbody>
+        <tr><td><b>Nested Loop</b></td><td>Para cada linha do lado externo, busca as correspondentes no interno (geralmente via índice).</td><td>Ótimo quando o lado externo tem poucas linhas. Vira desastre se o planejador subestimar <code>rows</code>: <code>loops</code> explode para dezenas de milhares.</td></tr>
+        <tr><td><b>Hash Join</b></td><td>Monta uma tabela hash em memória (<code>work_mem</code>) com o lado menor e varre o lado maior consultando o hash.</td><td>Excelente para junções por igualdade (<code>=</code>) de volumes médios/grandes sem ordenação prévia. Fica lento se estourar <code>work_mem</code> e gravar <em>batches</em> em disco.</td></tr>
+        <tr><td><b>Merge Join</b></td><td>Percorre os dois lados já ordenados pela chave de junção, em uma única passagem paralela.</td><td>Brilha em tabelas grandes já ordenadas por índice (evitando <code>Sort</code>) e não precisa segurar tudo na memória de uma vez.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <article class="prose">
+    <h2>Três sinais clássicos de gargalo no plano</h2>
+    <ul>
+      <li><strong><code>Index Cond</code> vs. <code>Filter</code></strong>: ver <code>Index Scan</code> não significa que a consulta está bem indexada. <code>Index Cond</code> é o que o índice realmente filtrou na árvore; <code>Filter</code> é o que o Postgres precisou descartar <em>depois</em> de buscar a linha no heap. Um <code>Index Scan</code> com <code>Rows Removed by Filter</code> alto pede um índice multicoluna melhor. (Em <code>Bitmap Heap Scan</code>, <code>Recheck Cond</code> é normal e só vira custo alto quando o bitmap estoura <code>work_mem</code> e fica <em>lossy</em>.)</li>
+      <li><strong>Sort ou Hash em disco (<code>work_mem</code>)</strong>: procure <code>Sort Method: external merge Disk: ...</code> (em vez de <code>quicksort Memory</code>) ou <code>Batches: &gt; 1</code> num Hash. Aumentar <code>work_mem</code> na sessão resolve — mas lembre que esse limite vale <strong>por nó de operação</strong>, não por consulta nem por conexão.</li>
+      <li><strong>Colunas correlacionadas (<code>CREATE STATISTICS</code>)</strong>: o <code>ANALYZE</code> coleta estatísticas por coluna isolada e assume independência entre elas. Em filtros como <code>cidade = 'Recife' AND estado = 'PE'</code>, o planejador multiplica as frações e subestima feio <code>rows</code>. Crie estatísticas multivariadas:</li>
+    </ul>
+<pre><code>CREATE STATISTICS clientes_cidade_estado (dependencies, ndistinct)
+  ON cidade, estado FROM clientes;
+ANALYZE clientes;</code></pre>
+
+    <h2>Cuidado: ANALYZE executa de verdade</h2>
+    <p>Com <code>ANALYZE</code>, o comando roda. O resultado do <code>SELECT</code> é descartado, mas um <code>INSERT</code>, <code>UPDATE</code> ou <code>DELETE</code> altera os dados normalmente. Para medir sem alterar nada, use uma transação e desfaça:</p>
+<pre><code>BEGIN;
+EXPLAIN (ANALYZE, BUFFERS, SETTINGS)
+UPDATE pedidos SET status = 'pago' WHERE id = 42;
+ROLLBACK;</code></pre>
+    <p><code>BUFFERS</code> mostra quantas páginas vieram do cache (<em>shared hit</em>) e quantas do disco (<em>read</em>) — no PostgreSQL 18, ele já vem ligado por padrão junto com <code>ANALYZE</code>. <code>SETTINGS</code> lista parâmetros fora do padrão (como <code>work_mem</code> ou <code>random_page_cost</code>) que influenciaram o plano. Para ler planos grandes, cole a saída em <a href="https://explain.dalibo.com" rel="noopener">explain.dalibo.com</a> ou <a href="https://explain.depesz.com" rel="noopener">explain.depesz.com</a>.</p>
+  </article>
+
+  <style is:global>
+    .q{background:var(--panel);margin-bottom:var(--space-sm)}
+    .planbox{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:var(--space-md);align-items:start}
+    .plan{list-style:none;margin:0;padding:var(--space-xs);background:var(--panel);border:1px solid var(--line);border-radius:0;overflow-x:auto}
+    .plan button{display:block;width:max-content;min-width:100%;min-height:44px;text-align:left;font:13.5px/1.4 var(--mono);border:0;border-radius:0;background:none;padding:var(--space-2xs) var(--space-xs);white-space:pre;color:var(--ink)}
+    .plan button:hover{background:var(--f-blue)}
+    .plan button[aria-pressed=true]{background:var(--butter);color:var(--ink)}
+    .explain{background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-md) var(--space-md);position:sticky;top:80px}
+    .explain h3{margin-bottom:var(--space-xs)}
+    .explain p{font-size:15.5px}
+    .small{font-size:14px;color:var(--soft);margin:var(--space-xs) 0 0}
+    .calc,.sel{margin:var(--space-xs) 0 var(--space-lg)}
+    .cgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-sm);margin:var(--space-xs) 0 var(--space-sm)}
+    .cgrid label{display:grid;align-content:start;gap:var(--space-2xs);font-size:14px}
+    .cgrid input[type=number]{width:100%;align-self:start;height:48px}
+    .cgrid .chk{display:flex;align-items:center;gap:var(--space-xs)}
+    .chk input{min-height:22px;width:22px}
+    .sum{font:15px/1.7 var(--mono);background:var(--f-blue);border-radius:0;padding:var(--space-sm) var(--space-sm);margin-bottom:var(--space-sm);overflow-wrap:anywhere}
+    .sum b{font-size:20px}
+    .sel input[type=range]{width:100%;margin:var(--space-xs) 0}
+    .strip{display:flex;height:46px;border-radius:0;overflow:hidden;position:relative;border:1.5px solid var(--ink)}
+    .z{display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;white-space:nowrap}
+    .z:nth-child(1){background:var(--f-mint)}.z:nth-child(2){background:var(--f-butter)}.z:nth-child(3){background:var(--f-peach)}
+    .z span{padding:0 var(--space-2xs)}
+    #s-m{position:absolute;top:-4px;bottom:-4px;width:4px;background:var(--ink);border-radius:0;transform:translateX(-2px)}
+    @media(max-width:860px){.planbox{grid-template-columns:minmax(0,1fr)}.explain{position:static}.cgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  </style>
+  <script is:inline>
+  {
+    const $ = (id) => document.getElementById(id);
+    const info = [
+      ['Hash Join', 'O nó do topo. Junta as linhas dos dois filhos usando uma tabela hash. cost=32.50..2215.10: só começa a devolver linhas depois que o Hash (filho de baixo) estiver pronto, por isso o custo inicial não é zero. A estimativa (980 linhas) bateu bem com o real (1012).'],
+      ['Hash Cond', 'A condição da junção. Para cada pedido, o banco calcula o hash de cliente_id e procura o cliente correspondente na tabela hash em memória.'],
+      ['Seq Scan on pedidos', 'Leu as 918 páginas da tabela. cost=0.00..2168.00 é exatamente 918 × seq_page_cost + 100000 × cpu_tuple_cost + 100000 × cpu_operator_cost. Refaça a conta na calculadora abaixo. Devolveu 1012 de 100 mil linhas: aqui um índice parcial em status = \'pendente\' ajudaria.'],
+      ['Filter', 'A condição aplicada linha a linha depois da leitura. Filter significa que não havia índice para usar: o banco leu tudo e descartou o que não batia.'],
+      ['Rows Removed by Filter', '98.988 linhas lidas e jogadas fora para devolver 1.012. Esse número alto é o sinal mais claro de que falta um índice adequado.'],
+      ['Hash', 'Monta a tabela hash com os clientes. O custo inicial é igual ao total (20.00..20.00) porque nada sai antes de tudo entrar.'],
+      ['Buckets e Memory Usage', 'A tabela hash coube em memória (72 kB, 1 batch). Se o work_mem fosse pequeno demais, apareceriam vários batches gravados em disco temporário, bem mais lento.'],
+      ['Seq Scan on clientes', 'Leu as 10 páginas de clientes: 10 × 1.0 + 1000 × 0.01 = 20.00. Para uma tabela de 10 páginas, Seq Scan é a escolha certa mesmo havendo índice.'],
+      ['Planning Time', 'Tempo gasto escolhendo o plano. Normalmente pequeno; fica alto com muitas tabelas na junção ou muitas partições.'],
+      ['Execution Time', 'O tempo real de execução no servidor, sem contar o envio do resultado pela rede ao cliente.'],
+    ];
+    const bs = [...document.querySelectorAll('#pl button')];
+    const pick = (i) => { bs.forEach((b, j) => b.setAttribute('aria-pressed', i === j)); $('ex').innerHTML = `<h3>${info[i][0]}</h3><p>${info[i][1]}</p>`; };
+    bs.forEach((b, i) => b.addEventListener('click', () => pick(i)));
+    pick(2);
+
+    const nf = (n, d = 2) => n.toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
+    function calc() {
+      const pg = +$('c-pg').value || 0, rw = +$('c-rw').value || 0, sp = +$('c-sp').value || 0, ct = +$('c-ct').value || 0, co = +$('c-co').value || 0, wh = $('c-wh').checked;
+      const a = pg * sp, b = rw * ct, c = wh ? rw * co : 0;
+      $('c-out').innerHTML = `${nf(pg, 0)} × ${sp} + ${nf(rw, 0)} × ${ct}${wh ? ` + ${nf(rw, 0)} × ${co}` : ''}<br>= ${nf(a)} + ${nf(b)}${wh ? ` + ${nf(c)}` : ''} = <b>${nf(a + b + c)}</b>`;
+    }
+    ['c-pg', 'c-rw', 'c-sp', 'c-ct', 'c-co', 'c-wh'].forEach((id) => $(id).addEventListener('input', calc));
+    calc();
+
+    function sel() {
+      const v = +$('s-pct').value, pos = Math.sqrt(v / 100) * 100;
+      const p = v === 0 ? 0.1 : v;
+      $('s-v').textContent = v === 0 ? 'menos de 1%' : v + '%';
+      $('s-m').style.left = pos + '%';
+      const z = p < 1 ? 0 : p < 10 ? 1 : 2;
+      $('s-t').textContent = ['Poucas linhas: descer o índice e buscar cada linha no heap sai barato.', 'Faixa intermediária: o bitmap junta as entradas do índice e lê as páginas do heap em ordem física, uma vez cada.', 'Uma fração grande: ler a tabela em sequência sai mais barato do que milhares de leituras aleatórias.'][z];
+    }
+    $('s-pct').addEventListener('input', sel); sel();
+  }
+  </script>
+</Base>

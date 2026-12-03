@@ -1,0 +1,36 @@
+// Ordem e metadados das lições. A cor de cada uma pinta a faixa da figura.
+export const licoes = [
+  { slug: 'indices', titulo: 'Por que índices existem', resumo: 'Varredura sequencial contra uma busca na árvore: quantas páginas cada uma lê.', cor: 'blue' },
+  { slug: 'b-tree', titulo: 'B-tree por dentro', resumo: 'Nós, folhas, divisões e por que três níveis bastam para centenas de milhões de linhas.', cor: 'mint' },
+  { slug: 'chave-primaria', titulo: 'Sequencial ou UUID', resumo: 'Como a escolha da chave primária muda quantas páginas cada inserção toca.', cor: 'peach' },
+  { slug: 'tipos-de-indice', titulo: 'Multicoluna, único, parcial', resumo: 'A ordem das colunas, os operadores que a B-tree entende e os outros tipos de índice.', cor: 'butter' },
+  { slug: 'explain', titulo: 'Lendo um EXPLAIN', resumo: 'Custo, linhas, loops e a conta que o planejador faz antes de escolher um plano.', cor: 'blue' },
+  { slug: 'mvcc-vacuum', titulo: 'MVCC, transações e VACUUM', resumo: 'Como o Postgres atualiza linhas sem travar leitores: versões, isolamento, bloat e faxina.', cor: 'mint' },
+  { slug: 'locks', titulo: 'Locks e concorrência', resumo: 'Quem espera quem: os modos de lock do Postgres e a fila que derruba produção.', cor: 'peach' },
+  { slug: 'pessimista-otimista', titulo: 'Lock pessimista e otimista', resumo: 'Travar antes ou conferir a versão depois: dois usuários disputando o último ingresso.', cor: 'butter' },
+  { slug: 'performance', titulo: 'Desempenho em 10 alavancas', resumo: 'Do índice ao particionamento: o que puxar primeiro quando o banco fica lento.', cor: 'mint' },
+];
+
+export const fontes = {
+  notion: { nome: 'Banco de dados (conceitos), notas no Notion', url: 'https://app.notion.com/p/renatoassis01/Banco-de-dados-conceitos-e17b3232070d4d3283b46f7c37ae7add' },
+  hussein: { nome: 'Hussein Nasser, Database Indexing Explained (with PostgreSQL)', url: 'https://www.youtube.com/watch?v=-qNSXK7s7_w' },
+  planetscale: { nome: 'Ben Dicken, B-trees and database indexes (PlanetScale)', url: 'https://planetscale.com/blog/btrees-and-database-indexes' },
+  savepoint: { nome: 'Fábio Telles, Chaves artificiais no PostgreSQL: desempenho (Savepoint)', url: 'https://savepoint.blog.br/2018/02/17/chaves-artificiais-no-postgresql-desempenho/' },
+  dlt: { nome: 'Dalto Curvelano, Introdução a índices no PostgreSQL', url: 'https://dlt.github.io/blog/posts/introducao-a-indices-postgresql/' },
+  bbgPerf: { nome: 'ByteByteGo, A cheatsheet on database performance', url: 'https://bytebytego.com/guides/a-cheatsheet-on-database-performance/' },
+  bbgLocks: { nome: 'ByteByteGo, Database locks explained', url: 'https://bytebytego.com/guides/what-are-the-differences-among-database-locks/' },
+  luke: { nome: 'Markus Winand, Use The Index, Luke! (anatomia de um índice)', url: 'https://use-the-index-luke.com/sql/anatomy' },
+  lukeWhere: { nome: 'Markus Winand, Use The Index, Luke! (a cláusula WHERE)', url: 'https://use-the-index-luke.com/sql/where-clause' },
+  lukeOffset: { nome: 'Markus Winand, Use The Index, Luke! (paginação sem OFFSET)', url: 'https://use-the-index-luke.com/no-offset' },
+  pgIndexes: { nome: 'Documentação do PostgreSQL, capítulo Indexes', url: 'https://www.postgresql.org/docs/current/indexes.html' },
+  pgExplain: { nome: 'Documentação do PostgreSQL, Using EXPLAIN', url: 'https://www.postgresql.org/docs/current/using-explain.html' },
+  pgLocks: { nome: 'Documentação do PostgreSQL, Explicit Locking', url: 'https://www.postgresql.org/docs/current/explicit-locking.html' },
+  pgIso: { nome: 'Documentação do PostgreSQL, Transaction Isolation', url: 'https://www.postgresql.org/docs/current/transaction-iso.html' },
+  pgMvcc: { nome: 'Documentação do PostgreSQL, Concurrency Control (MVCC)', url: 'https://www.postgresql.org/docs/current/mvcc.html' },
+  pgVacuum: { nome: 'Documentação do PostgreSQL, Routine Vacuuming', url: 'https://www.postgresql.org/docs/current/routine-vacuuming.html' },
+  pgHot: { nome: 'Documentação do PostgreSQL, Heap-Only Tuples (HOT)', url: 'https://www.postgresql.org/docs/current/storage-hot.html' },
+  pgStats: { nome: 'Documentação do PostgreSQL, Monitoring Database Activity (pg_stat_activity)', url: 'https://www.postgresql.org/docs/current/monitoring-stats.html' },
+  pgStatStatements: { nome: 'Documentação do PostgreSQL, pg_stat_statements', url: 'https://www.postgresql.org/docs/current/pgstatstatements.html' },
+  pgSelect: { nome: 'Documentação do PostgreSQL, SELECT ... FOR UPDATE (The Locking Clause)', url: 'https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE' },
+  interdb: { nome: 'Hironobu Suzuki, The Internals of PostgreSQL', url: 'https://www.interdb.jp/pg/' },
+};

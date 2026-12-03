@@ -1,0 +1,82 @@
+---
+import '../styles/global.css';
+import { licoes, fontes } from '../data/licoes.js';
+
+const { titulo, slug = null, lede = '', fontesUsadas = [] } = Astro.props;
+const i = licoes.findIndex((l) => l.slug === slug);
+const ant = i > 0 ? licoes[i - 1] : null;
+const prox = i >= 0 && i < licoes.length - 1 ? licoes[i + 1] : null;
+const href = (s) => `./${s}.html`;
+---
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{slug ? `${titulo}, Página a página` : 'Página a página'}</title>
+  <meta name="description" content={lede} />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;700;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet" />
+  <style is:global>html,body{overflow-x:clip}</style>
+</head>
+<body>
+  <header class="top">
+    <div class="container">
+      <a class="brand" href="./index.html" aria-label="Página a página, início">
+        <svg width="34" height="34" viewBox="0 0 30 30" aria-hidden="true">
+          <rect x="8" y="2" width="19" height="23" fill="var(--color-accent)" stroke="var(--color-ink)" stroke-width="2.4" />
+          <rect x="3" y="6" width="19" height="23" fill="var(--color-paper)" stroke="var(--color-ink)" stroke-width="2.4" />
+          <rect x="7" y="11" width="11" height="3" fill="var(--color-ink)" />
+          <rect x="7" y="18" width="7" height="3" fill="var(--color-muted)" />
+        </svg>
+        Página a página
+      </a>
+      <nav aria-label="Principal">
+        <a href="./index.html" aria-current={slug ? undefined : 'page'}>Lições</a>
+        <a href="./performance.html" aria-current={slug === 'performance' ? 'page' : undefined}>Cheatsheet</a>
+      </nav>
+    </div>
+  </header>
+  {slug ? (
+    <div class="shell">
+      <aside class="rail" aria-label="Lições">
+        <p class="lbl">Lições</p>
+        <ol>
+          {licoes.map((l, n) => (
+            <li><a href={href(l.slug)} aria-current={l.slug === slug ? 'page' : undefined}><span>{n + 1}</span>{l.titulo}</a></li>
+          ))}
+        </ol>
+      </aside>
+      <main>
+        <div class="head">
+          <h1>{titulo}</h1>
+          {lede && <p class="lede">{lede}</p>}
+          <p class="no"><span class="visually-hidden">Lição </span>{i + 1}<span class="visually-hidden"> de {licoes.length}</span></p>
+        </div>
+        <slot />
+        <nav class="pager" aria-label="Navegação entre lições">
+          {ant && <a href={href(ant.slug)}><small>Anterior</small>{ant.titulo}</a>}
+          {prox && <a class="nx" href={href(prox.slug)}><small>Próxima</small>{prox.titulo}</a>}
+        </nav>
+        {fontesUsadas.length > 0 && (
+          <section class="src">
+            <h3>Fontes</h3>
+            <ul>{fontesUsadas.map((k) => <li><a href={fontes[k].url} rel="noopener">{fontes[k].nome}</a></li>)}</ul>
+          </section>
+        )}
+      </main>
+    </div>
+  ) : (
+    <slot />
+  )}
+  <footer class="foot">
+    <div class="container">
+      <a class="mast" href="./index.html">Página a página</a>
+      <div class="row">
+        <p>Lições de banco de dados com PostgreSQL.</p>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

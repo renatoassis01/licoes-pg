@@ -1,0 +1,157 @@
+---
+import Base from '../layouts/Base.astro';
+
+// As 10 alavancas do cheatsheet da ByteByteGo, com o que cada uma significa no Postgres.
+const itens = [
+  { n: 'Indexação', c: 'mint', g: 'Acelera a leitura. Índice demais deixa a escrita lenta; revise os índices com frequência.',
+    pg: '<p>Procure índices nunca usados (<code>idx_scan = 0</code>), crie os novos sem travar escritas e remova os antigos sem travar leituras — sempre fora de <code>BEGIN ... COMMIT</code>.</p><pre><code>SELECT indexrelname, idx_scan,\n       pg_size_pretty(pg_relation_size(indexrelid))\nFROM pg_stat_user_indexes ORDER BY idx_scan;\n\nCREATE INDEX CONCURRENTLY ...;\nDROP INDEX CONCURRENTLY ...;</code></pre>', l: 'indices' },
+  { n: 'Otimização de consultas', s: 'Consultas', c: 'blue', g: 'Use EXPLAIN para analisar planos, evite SELECT * e escreva WHERE que usem índice.',
+    pg: '<p>Pagine pela chave, não por <code>OFFSET</code>: o OFFSET lê e descarta todas as linhas anteriores, e fica mais lento a cada página.</p><pre><code>-- lento na página 500\nSELECT * FROM pedidos ORDER BY id DESC\nLIMIT 20 OFFSET 10000;\n\n-- constante: continua de onde parou\nSELECT * FROM pedidos WHERE id &lt; :ultimo_id\nORDER BY id DESC LIMIT 20;</code></pre>', l: 'explain' },
+  { n: 'Pool de conexões', s: 'Conexões', c: 'butter', g: 'Reaproveitar conexões evita o custo de abrir uma nova a cada requisição e melhora o tempo de resposta.',
+    pg: '<p>Cada conexão do Postgres é um processo do sistema operacional, com memória própria. Centenas de conexões ociosas custam caro. Ponha um PgBouncer em <em>transaction mode</em> na frente e mantenha <code>max_connections</code> baixo (dezenas a poucas centenas).</p><p><strong>Atenção em transaction mode:</strong> recursos presos à sessão (<code>SET</code> fora de transação, tabelas temporárias, <code>LISTEN/NOTIFY</code> e <code>pg_advisory_lock</code> de sessão) não funcionam entre comandos. Use <code>pg_advisory_xact_lock</code> e, para <em>prepared statements</em>, PgBouncer 1.21+ com <code>max_prepared_statements</code>.</p>' },
+  { n: 'Cache', c: 'peach', g: 'Na aplicação (Redis, Memcached) ou no banco.',
+    pg: '<p>O Postgres não tem cache de resultado de consulta. Ele cacheia <strong>páginas</strong>: <code>shared_buffers</code> (comece com ~25% da RAM) mais o cache de disco do sistema. Para resultados caros e repetidos, use <code>MATERIALIZED VIEW</code> com <code>REFRESH ... CONCURRENTLY</code>, ou cache na aplicação.</p><pre><code>-- taxa de acerto do cache (quer &gt; 99%)\nSELECT round(sum(blks_hit) * 100.0 / nullif(sum(blks_hit + blks_read), 0), 2)\nFROM pg_stat_database;</code></pre><p><strong>Armadilha:</strong> 99% de cache hit não prova que o banco está saudável — um <code>Seq Scan</code> repetido numa tabela que cabe na RAM dá 100% de hit e ainda derrete a CPU.</p>' },
+  { n: 'Sharding', c: 'mint', g: 'Distribui os dados entre vários bancos. Serve para volumes enormes e para escalar escrita.',
+    pg: '<p>É o último recurso: junções e transações entre shards ficam difíceis. Antes, esgote réplicas, particionamento e uma máquina maior. Quando precisar, o Citus faz sharding como extensão do Postgres; a alternativa é fazer na aplicação, por cliente ou região.</p>' },
+  { n: 'Replicação', c: 'blue', g: 'Primário e réplicas (ou multi-primário) para escalar leitura e ter alta disponibilidade.',
+    pg: '<p>Replicação física por streaming cria réplicas só de leitura. Mande relatórios e consultas pesadas para elas. Lembre do atraso (<em>replication lag</em>): a réplica pode estar segundos atrás. Patroni cuida de failover. Multi-primário não é nativo; replicação lógica copia tabelas escolhidas entre bancos.</p>' },
+  { n: 'Hardware', c: 'butter', g: 'RAM suficiente, armazenamento rápido (SSD) e CPU adequada.',
+    pg: '<p>O alvo é o <em>working set</em> (dados e índices quentes) caber na RAM. Em SSD/NVMe, baixe <code>random_page_cost</code> para 1.1, assim o planejador para de fugir de índices. CPU extra vira consultas paralelas (<code>max_parallel_workers_per_gather</code>).</p>' },
+  { n: 'Monitoramento', c: 'peach', g: 'Tempo de resposta das consultas, uso de CPU e I/O de disco.',
+    pg: '<p>Use <code>pg_stat_activity</code> (ou o CLI <code>pg_activity</code>) para ver o que roda <strong>agora</strong>, e <code>pg_stat_statements</code> para achar o que mais consome tempo <strong>no total</strong>: uma consulta de 5 ms chamada um milhão de vezes pesa mais que uma de 2 s chamada uma vez.</p><pre><code>SELECT calls, round(total_exec_time::numeric) AS ms_total,\n       round(mean_exec_time::numeric, 1) AS ms_media, query\nFROM pg_stat_statements\nORDER BY total_exec_time DESC LIMIT 10;</code></pre><p>Complete com <code>log_min_duration_statement</code> e <code>auto_explain</code>. Veja o <a href="#diagnostico">kit de diagnóstico completo</a> abaixo.</p>' },
+  { n: 'Normalização e desnormalização', s: 'Normalização', c: 'mint', g: 'Normalizar reduz redundância. Desnormalizar acelera leitura, ao custo de dados repetidos.',
+    pg: '<p>Comece normalizado. Desnormalize com ferramentas que o banco mantém: colunas geradas (<code>GENERATED ALWAYS AS ... STORED</code>, ou <code>VIRTUAL</code> no PostgreSQL 18), visões materializadas e contadores atualizados por gatilho. Um campo <code>jsonb</code> serve para atributos variáveis, não para fugir do modelo.</p><p><strong>Detalhe de armazenamento (“tetris de colunas”):</strong> no Postgres, colunas de 8 bytes (<code>bigint</code>, <code>timestamptz</code>) precisam alinhar em múltiplos de 8. Colocar um <code>boolean</code> (1 byte) entre dois <code>bigint</code> desperdiça 7 bytes de <em>padding</em> por linha. Em tabelas muito grandes, declare colunas de 8 → 4 → 2 → 1 byte e deixe tipos variáveis (<code>text</code>, <code>jsonb</code>) por último para economizar 10% a 20% sem custo.</p>' },
+  { n: 'Particionamento', c: 'blue', g: 'Horizontal (por linhas) ou vertical (por colunas), para consultas mais rápidas e manutenção mais fácil.',
+    pg: '<p>O particionamento declarativo divide uma tabela por <code>RANGE</code>, <code>LIST</code> ou <code>HASH</code>. O planejador ignora as partições fora do filtro (<em>partition pruning</em>), e apagar dados antigos vira <code>DROP</code> de uma partição, instantâneo, em vez de um <code>DELETE</code> gigante.</p><pre><code>CREATE TABLE eventos (id bigint, criado_em timestamptz)\n  PARTITION BY RANGE (criado_em);\nCREATE TABLE eventos_2026_12 PARTITION OF eventos\n  FOR VALUES FROM (\'2026-12-01\') TO (\'2027-01-01\');</code></pre><p><strong>Custos a lembrar:</strong> toda <code>PRIMARY KEY</code> ou <code>UNIQUE</code> precisa incluir a chave de particionamento, e centenas/milhares de partições aumentam o <code>Planning Time</code>.</p>' },
+];
+---
+<Base slug="performance" titulo="Desempenho em 10 alavancas" lede="Dez alavancas para destravar um banco lento — do índice ao sharding — e o que cada uma significa na prática no PostgreSQL." fontesUsadas={['bbgPerf', 'lukeOffset', 'pgExplain', 'pgIndexes', 'pgVacuum', 'pgStats', 'pgStatStatements']}>
+  <section class="band mint wide" aria-label="Cheatsheet de desempenho">
+    <div class="wheelbox">
+      <div class="wheel" id="wh">
+        <svg class="hub" viewBox="0 0 200 200" aria-hidden="true">
+          <circle cx="100" cy="100" r="96" fill="none" stroke="var(--ink)" stroke-width="1.2" stroke-dasharray="4 6" opacity=".5" />
+          <ellipse cx="100" cy="70" rx="44" ry="14" fill="var(--blue)" />
+          <path d="M56 70v60c0 8 20 14 44 14s44-6 44-14V70" fill="var(--blue)" />
+          <path d="M56 90c0 8 20 14 44 14s44-6 44-14M56 110c0 8 20 14 44 14s44-6 44-14" fill="none" stroke="var(--bg)" stroke-width="3" />
+          <ellipse cx="100" cy="70" rx="44" ry="14" fill="none" stroke="var(--bg)" stroke-width="3" />
+          <text x="100" y="170" text-anchor="middle" font-size="15" font-weight="700" fill="var(--ink)">PostgreSQL</text>
+        </svg>
+        {itens.map((it, i) => (
+          <button class={`spoke ${it.c}`} data-i={i} aria-pressed={i === 1 ? 'true' : 'false'} style={`--x:${[66, 76, 80, 76, 66, 34, 24, 20, 24, 34][i]}%;--y:${i < 5 ? 12 + i * 19 : 88 - (i - 5) * 19}%`}>
+            <span>{i + 1}</span>{it.s || it.n}
+          </button>
+        ))}
+      </div>
+      <article class="detail" id="dt" aria-live="polite">
+        {itens.map((it, i) => (
+          <div class="pane" data-p={i} hidden={i !== 1}>
+            <h3>{it.n}</h3>
+            <p class="g">{it.g}</p>
+            <div class="pgx" set:html={it.pg} />
+            {it.l && <p><a href={`./${it.l}.html`}>Ver a lição sobre isso</a></p>}
+          </div>
+        ))}
+      </article>
+    </div>
+  </section>
+
+  <article class="prose">
+    <h2>Por onde começar</h2>
+    <p>As dez alavancas não valem o mesmo. Em quase todo sistema lento, a ordem que mais rende é esta, da mais barata para a mais cara:</p>
+    <ol>
+      <li><strong>Meça.</strong> Ative <code>pg_stat_statements</code> e ache as 10 consultas que mais consomem tempo total. Sem isso, toda otimização é palpite.</li>
+      <li><strong>Leia o plano</strong> de cada uma com <code>EXPLAIN (ANALYZE, BUFFERS)</code>. Procure Seq Scan com muitas <em>Rows Removed by Filter</em>, estimativas muito erradas e Sorts em disco.</li>
+      <li><strong>Crie ou ajuste índices</strong>, com <code>CONCURRENTLY</code> (e confira se todas as chaves estrangeiras importantes têm índice). Quase sempre é aqui que está o ganho de 10× ou 100×.</li>
+      <li><strong>Confira o autovacuum e o bloat</strong>: tabelas com muitos <code>UPDATE</code>s/<code>DELETE</code>s sem faxina em dia ficam lentas aos poucos e estragam <em>Index Only Scans</em> (veja <a href="./mvcc-vacuum.html">MVCC e VACUUM</a>).</li>
+      <li><strong>Reescreva consultas</strong>: paginação por chave, menos colunas, sem funções sobre colunas indexadas, sem N+1 no ORM e escritas em lote (<code>COPY</code> ou <code>INSERT</code> multi-linha).</li>
+      <li><strong>Pool de conexões</strong> e ajustes de memória (<code>shared_buffers</code>, <code>work_mem</code>).</li>
+      <li><strong>Réplicas de leitura</strong> para relatórios, e <strong>particionamento</strong> para tabelas de séries temporais grandes.</li>
+      <li><strong>Cache na aplicação</strong> para o que é lido muito e muda pouco.</li>
+      <li><strong>Sharding</strong>, só quando uma máquina não aguenta mais a escrita.</li>
+    </ol>
+    <div class="note"><strong>Um aviso do Use The Index, Luke!</strong>Muita lentidão “do banco” é a aplicação pedindo dados de um jeito que nenhum índice salva: mil consultas pequenas em vez de uma, paginação com OFFSET profundo, ou um ORM que busca tudo para filtrar na memória. Olhe para a consulta antes de olhar para o hardware.</div>
+
+    <h2 id="diagnostico">Diagnóstico ao vivo: pg_stat_activity e pg_stat_statements</h2>
+    <p>Duas views resolvem quase toda investigação em produção, e respondem perguntas diferentes: <code>pg_stat_activity</code> mostra o que está acontecendo <strong>neste segundo</strong>; <code>pg_stat_statements</code> mostra o que mais pesou <strong>ao longo do tempo</strong>.</p>
+
+    <h3>1. O que está rodando agora: pg_stat_activity (e o CLI pg_activity)</h3>
+    <p>Cada conexão ativa aparece como uma linha em <code>pg_stat_activity</code>. A consulta abaixo pega tanto queries lentas rodando (<code>active</code>) quanto transações esquecidas abertas (<code>idle in transaction</code>), junto com o motivo de espera:</p>
+<pre><code>SELECT pid, usename, state, wait_event_type, wait_event,
+       now() - xact_start  AS tempo_xact,
+       now() - query_start AS tempo_query,
+       left(query, 90)     AS query
+FROM pg_stat_activity
+WHERE state &lt;&gt; 'idle' AND pid &lt;&gt; pg_backend_pid()
+ORDER BY xact_start NULLS LAST;</code></pre>
+    <ul>
+      <li><strong><code>wait_event_type</code></strong> diz onde a sessão está presa: <code>Lock</code> (esperando lock — use a consulta de <code>pg_blocking_pids</code> da lição de <a href="./locks.html">locks</a>), <code>IO</code> (lendo/gravando disco), <code>LWLock</code> (disputa interna de memória/WAL) ou <code>Client</code> (esperando a aplicação ler o resultado).</li>
+      <li><strong>CLI <code>pg_activity</code></strong>: se você tem acesso ao terminal, o <a href="https://github.com/dalibo/pg_activity" rel="noopener"><code>pg_activity</code></a> funciona como um <code>htop</code> para PostgreSQL — lê <code>pg_stat_activity</code> em tempo real, destaca bloqueios e permite cancelar/encerrar sessões direto pelo teclado.</li>
+    </ul>
+
+    <h3>2. O que mais consome o banco: pg_stat_statements</h3>
+    <p>Ao contrário de <code>pg_stat_activity</code>, a extensão <code>pg_stat_statements</code> agrega o histórico de todas as consultas normalizadas (trocando literais por <code>$1</code>, <code>$2</code>). Para ativar, adicione <code>shared_preload_libraries = 'pg_stat_statements'</code> no <code>postgresql.conf</code>, reinicie o Postgres e rode <code>CREATE EXTENSION pg_stat_statements;</code> no banco.</p>
+<pre><code>SELECT calls,
+       round(total_exec_time::numeric)                          AS ms_total,
+       round(mean_exec_time::numeric, 1)                        AS ms_media,
+       round((rows::numeric / nullif(calls, 0)), 1)             AS linhas_media,
+       shared_blks_read                                         AS lidas_disco,
+       shared_blks_hit                                          AS lidas_cache,
+       left(query, 90)                                          AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 15;</code></pre>
+    <p>Olhe também ordenando por <code>shared_blks_read DESC</code> (quem mais bate em disco) e por <code>mean_exec_time DESC</code> (quem tem a pior latência individual). Depois de subir um índice novo, você pode zerar os contadores com <code>SELECT pg_stat_statements_reset();</code> para comparar o antes e depois com clareza. Para capturar automaticamente o <code>EXPLAIN</code> das consultas lentas no log, ative também a extensão <code>auto_explain</code>.</p>
+
+    <h3>3. Acompanhando operações longas ao vivo</h3>
+    <p>Rodou um <code>CREATE INDEX CONCURRENTLY</code> ou quer saber se o <code>VACUUM</code> está andando? O Postgres expõe views de progresso em tempo real (além de <code>pg_stat_io</code> a partir do PostgreSQL 16 para detalhar I/O por tipo de processo):</p>
+<pre><code>-- progresso de CREATE INDEX / REINDEX CONCURRENTLY
+SELECT pid, relid::regclass AS tabela, phase,
+       blocks_done, blocks_total, tuples_done, tuples_total
+FROM pg_stat_progress_create_index;
+
+-- progresso de VACUUM / autovacuum
+SELECT pid, relid::regclass AS tabela, phase,
+       heap_blks_scanned, heap_blks_total
+FROM pg_stat_progress_vacuum;</code></pre>
+
+    <h2>Cargas em massa: COPY, índice depois e UNLOGGED</h2>
+    <p>Quando o problema não é uma consulta de usuário, mas importar milhões de linhas (ETL, migração, backfill), três técnicas mudam a ordem de grandeza:</p>
+    <ul>
+      <li><strong>Use <code>COPY</code> em vez de <code>INSERT</code> linha a linha</strong> (ou pelo menos <code>INSERT</code> multi-linha / <code>unnest</code> em lotes de alguns milhares): reduz drasticamente o ida-e-volta de rede, o parse e a pressão de WAL.</li>
+      <li><strong>Crie índices depois da carga inicial</strong>: popular uma tabela vazia e só depois rodar <code>CREATE INDEX</code> ordena tudo de uma vez e constrói uma B-tree muito mais compacta e rápida do que ir dividindo páginas durante milhões de inserções.</li>
+      <li><strong>Tabelas <code>UNLOGGED</code> para staging ou cache</strong>: pulam a escrita no WAL e gravam bem mais rápido. O preço é explícito: não são replicadas e ficam vazias se o servidor reiniciar de forma inesperada — use apenas para dados descartáveis ou reprocessáveis.</li>
+    </ul>
+  </article>
+
+  <style is:global>
+    .wheelbox{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:var(--space-lg);align-items:start}
+    .wheel{position:relative;aspect-ratio:1;max-width:560px;width:100%;margin:0 auto}
+    .hub{position:absolute;left:37%;top:37%;width:26%;height:26%}
+    .spoke{position:absolute;left:var(--x);top:var(--y);width:max-content;max-width:48%;white-space:nowrap;min-height:44px;padding:var(--space-2xs) var(--space-xs);font-size:13.5px;line-height:1.2;border-radius:0;border:1.5px solid var(--ink);transform:translate(-50%,-50%);text-align:left;display:flex;gap:var(--space-2xs);align-items:center}
+    .spoke span{font-family:var(--mono);font-size:12px;flex:none;width:20px;height:20px;border-radius:0;display:grid;place-items:center;background:var(--panel);border:1px solid var(--ink)}
+    .spoke.mint{background:var(--f-mint)}.spoke.blue{background:var(--f-blue)}.spoke.butter{background:var(--f-butter)}.spoke.peach{background:var(--f-peach)}
+    .spoke[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+    .spoke[aria-pressed=true] span{background:var(--butter);color:var(--ink)}
+    .detail{background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-md) var(--space-lg);min-height:100%}
+    .detail h3{font-size:26px;margin-bottom:var(--space-xs)}
+    .detail .g{color:var(--soft);border-bottom:1px solid var(--line);padding-bottom:var(--space-sm)}
+    .detail pre{font-size:13px}
+    @media(max-width:1100px){.wheelbox{grid-template-columns:minmax(0,1fr)}}
+    @media(max-width:600px){
+      .wheel{aspect-ratio:auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-xs);max-width:none}
+      .hub{display:none}
+      .spoke{position:static;transform:none;width:auto;max-width:none;white-space:normal}
+    }
+  </style>
+  <script is:inline>
+  {
+    const bs = [...document.querySelectorAll('.spoke')], ps = [...document.querySelectorAll('.pane')];
+    bs.forEach((b, i) => b.addEventListener('click', () => {
+      bs.forEach((x, j) => x.setAttribute('aria-pressed', i === j));
+      ps.forEach((p, j) => { p.hidden = i !== j; });
+      if (innerWidth < 1100) document.getElementById('dt').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }));
+  }
+  </script>
+</Base>

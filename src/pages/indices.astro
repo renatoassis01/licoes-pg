@@ -1,0 +1,176 @@
+---
+import Base from '../layouts/Base.astro';
+---
+<Base slug="indices" titulo="Por que índices existem" lede="Sem índice, o banco lê a tabela inteira para achar uma linha. Com índice, lê duas ou três páginas. Escolha um id e compare." fontesUsadas={['notion', 'luke', 'hussein', 'dlt', 'pgIndexes', 'pgHot']}>
+  <section class="band blue wide" aria-label="Simulação de busca">
+    <div class="ctrls">
+      <label for="q-id">SELECT conteudo FROM teste1 WHERE id =</label>
+      <input id="q-id" type="number" min="1" max="64" value="42" />
+      <button id="b-seq" aria-pressed="true">Sem índice</button>
+      <button id="b-idx" aria-pressed="false">Com índice em id</button>
+      <button id="b-go" class="pri">Executar</button>
+    </div>
+    <div class="fig" id="f1" style="min-height:360px"><svg id="s1" role="img" aria-label="Páginas da tabela e do índice"></svg></div>
+    <div class="read" aria-live="polite">
+      <span>Plano <b id="r-plan">Seq Scan</b></span>
+      <span>Páginas lidas <b id="r-pg">0</b></span>
+      <span>Linhas comparadas <b id="r-rows">0</b></span>
+      <span id="r-msg"></span>
+    </div>
+  </section>
+
+  <article class="prose">
+    <h2>A tabela é um monte de páginas</h2>
+    <p>O Postgres guarda cada tabela em arquivos divididos em páginas de 8 KB (o <em>heap</em>). As linhas entram onde houver espaço, sem ordem garantida. Na figura, a tabela <code>teste1</code> tem 64 linhas em 8 páginas, e os ids estão embaralhados, como ficam numa tabela de verdade depois de alguns <code>UPDATE</code> e <code>DELETE</code>.</p>
+<pre><code>CREATE TABLE teste1 (
+    id        integer,
+    conteudo  varchar
+);
+
+SELECT conteudo FROM teste1 WHERE id = 42;</code></pre>
+    <p>Sem índice, o banco não tem como saber onde está o id 42, nem se existe só um. Ele lê <strong>todas</strong> as páginas, linha por linha. Com 64 linhas isso é nada. Com 50 milhões, são milhares de páginas para devolver uma linha.</p>
+    <div class="note"><strong>E quando uma linha não cabe nos 8 KB? (TOAST)</strong>No Postgres, uma linha nunca atravessa duas páginas do heap. Quando um campo <code>text</code> ou <code>jsonb</code> passa de ~2 KB, o banco comprime o valor (<code>pglz</code> ou <code>lz4</code>) e, se continuar grande, move o conteúdo para uma tabela auxiliar chamada <strong>TOAST</strong> (<em>The Oversized-Attribute Storage Technique</em>), deixando só um ponteiro de 18 bytes na página principal. É mais um motivo prático para evitar <code>SELECT *</code>: se a consulta não pede a coluna gigante, o Postgres nem encosta na tabela TOAST.</div>
+
+    <h2>O índice é o índice remissivo do livro</h2>
+    <p>Livros técnicos têm, no final, uma lista alfabética dos termos com o número da página. Você consulta a lista e vai direto à página, sem ler o livro inteiro. Um índice de banco é isso: uma estrutura separada, ordenada pela coluna indexada, em que cada entrada aponta para a linha no heap (o <code>ctid</code>, <em>Current Tuple ID</em>, que é página e posição — você pode vê-lo em qualquer tabela rodando <code>SELECT ctid, id FROM teste1 LIMIT 5;</code>).</p>
+<pre><code>CREATE INDEX teste1_id_idx ON teste1 (id);
+
+-- em produção, use CONCURRENTLY para não bloquear INSERT/UPDATE/DELETE:
+CREATE INDEX CONCURRENTLY teste1_id_idx ON teste1 (id);</code></pre>
+    <p>Em tabelas em produção, prefira sempre <code>CREATE INDEX CONCURRENTLY</code>: o <code>CREATE INDEX</code> comum bloqueia todas as escritas enquanto constrói a árvore. Os cuidados práticos (e os locks envolvidos) aparecem nas lições de <a href="./tipos-de-indice.html#concurrently">tipos de índice</a> e <a href="./locks.html">locks e concorrência</a>.</p>
+    <p>Assim como o autor escolhe que termos vão para o índice remissivo, quem projeta o banco escolhe quais colunas indexar. Índices ajudam:</p>
+    <ul>
+      <li>em <code>SELECT</code> com <code>WHERE</code> seletivo;</li>
+      <li>em <code>UPDATE</code> e <code>DELETE</code> com condição de busca, que primeiro precisam achar as linhas;</li>
+      <li>em junções: um índice na coluna do <code>JOIN</code> pode acelerar muito a consulta;</li>
+      <li>em <code>ORDER BY</code> e <code>LIMIT</code>, porque o índice já está ordenado.</li>
+    </ul>
+
+    <h2>Os três passos de uma busca por índice</h2>
+    <p>Markus Winand, no <em>Use The Index, Luke!</em>, separa a busca em três passos. Entender os três desfaz o mito do “índice que ficou lento”:</p>
+    <ol>
+      <li><strong>Descer a árvore</strong>: da raiz até a folha. Custa poucas páginas e cresce muito devagar (logaritmo).</li>
+      <li><strong>Seguir a cadeia de folhas</strong>: se várias entradas batem com a condição, o banco anda pela lista ligada das folhas.</li>
+      <li><strong>Buscar a linha na tabela</strong>: para cada entrada, ler a página do heap. Se forem mil linhas espalhadas, podem ser mil páginas.</li>
+    </ol>
+    <p>O passo 1 quase nunca é o problema. Quando um índice “fica lento”, quase sempre são os passos 2 e 3 que leem muitas linhas.</p>
+    <div class="note"><strong>Index Only Scan</strong>Se todas as colunas que a consulta pede estão no índice, o Postgres pode pular o passo 3. Por exemplo, <code>SELECT id FROM employees WHERE id = 2000</code> vira <em>Index Only Scan</em>, enquanto <code>SELECT name ...</code> com o mesmo filtro precisa ir ao heap. A cláusula <code>INCLUDE</code> põe colunas extras na folha para isso — desde que o <code>VACUUM</code> mantenha o <em>visibility map</em> em dia (veja as lições de <a href="./explain.html">EXPLAIN</a> e <a href="./mvcc-vacuum.html">MVCC e VACUUM</a>).</div>
+
+    <h2>O preço de cada índice</h2>
+    <p>Índice não é de graça, e deve ser usado com critério:</p>
+    <ul>
+      <li><strong>Espaço em disco</strong>: o índice é gravado e aumenta o tamanho do banco.</li>
+      <li><strong>Escritas mais lentas</strong>: cada <code>INSERT</code> precisa atualizar todos os índices da tabela. No <code>UPDATE</code>, há uma otimização importante do Postgres chamada <strong>HOT (Heap-Only Tuple)</strong>: se o comando não altera nenhuma coluna indexada e existe espaço livre na mesma página do heap, nenhum índice é tocado. Por isso, criar um índice numa coluna atualizada com frequência sai caro em dobro — ele quebra o HOT e força a atualização de todos os índices da tabela. Já o <code>DELETE</code> só marca a linha no heap; quem limpa as entradas mortas nos índices depois é o <code>VACUUM</code>.</li>
+      <li><strong>Mais uma peça para manter</strong>: índices incham (<em>bloat</em>), precisam de <code>VACUUM</code> (e às vezes <code>REINDEX CONCURRENTLY</code>) e competem por memória no cache.</li>
+    </ul>
+    <p>Índices não usados devem ser removidos. A view <code>pg_stat_user_indexes</code> mostra quantas vezes cada um foi usado (coluna <code>idx_scan</code>).</p>
+    <div class="note warn"><strong>Uma correção em relação a materiais antigos</strong>Textos da época do PostgreSQL 8.0 dizem que uma consulta usa no máximo um índice por tabela. Desde a versão 8.1 o Postgres combina vários índices com <em>Bitmap Index Scan</em> (<code>BitmapAnd</code> e <code>BitmapOr</code>), por exemplo em <code>WHERE a = 1 OR b = 2</code> com um índice em cada coluna. A lição sobre <a href="./explain.html">EXPLAIN</a> mostra quando isso acontece.</div>
+
+    <h2>Quando o índice não ajuda</h2>
+    <p>Se a consulta devolve uma fração grande da tabela, ler o heap em sequência sai mais barato do que pular de página em página. Selecionar 1.000 de 100.000 linhas pode valer um índice. Selecionar 1 de 100 linhas não vale: as 100 linhas cabem numa página só, e nada é mais rápido que ler uma página. Por isso é preciso testar com dados reais e volumes reais. A lição sobre EXPLAIN mostra como medir.</p>
+  </article>
+
+  <script is:inline>
+  {
+    const svg = document.getElementById('s1'), box = document.getElementById('f1');
+    const q = document.getElementById('q-id'), bs = document.getElementById('b-seq'), bi = document.getElementById('b-idx'), go = document.getElementById('b-go');
+    const rPlan = document.getElementById('r-plan'), rPg = document.getElementById('r-pg'), rRows = document.getElementById('r-rows'), rMsg = document.getElementById('r-msg');
+    let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const ids = Array.from({ length: 64 }, (_, i) => i + 1);
+    for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; }
+    const heap = Array.from({ length: 8 }, (_, p) => ids.slice(p * 8, p * 8 + 8));
+    const where = (id) => { const p = heap.findIndex((pg) => pg.includes(id)); return { p, s: heap[p].indexOf(id) }; };
+    const st = { mode: 'seq', target: 42, step: -1, timer: null };
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function draw() {
+      const W = box.clientWidth, narrow = W < 620;
+      const idxW = st.mode === 'idx' ? (narrow ? W : Math.min(250, W * 0.3)) : 0;
+      const idxH = st.mode === 'idx' && narrow ? 200 : 0;
+      const hx = narrow ? 0 : idxW + (idxW ? 28 : 0), hy = idxH;
+      const cols = narrow ? 4 : 8, gap = 10, pw = (W - hx - gap * (cols - 1)) / cols;
+      const ph = 8 * 19 + 32, rowsN = 8 / cols;
+      const H = hy + rowsN * (ph + gap) + 4;
+      box.style.minHeight = H + 'px';
+      const t = where(st.target);
+      let s = '';
+      // heap
+      heap.forEach((pg, p) => {
+        const x = hx + (p % cols) * (pw + gap), y = hy + Math.floor(p / cols) * (ph + gap);
+        let read = false;
+        if (st.mode === 'seq') read = st.step >= p * 8;
+        else read = st.step >= 2 && p === t.p;
+        s += `<g transform="translate(${x},${y})">`;
+        s += `<rect width="${pw}" height="${ph}" fill="${read ? 'var(--f-mint)' : 'var(--panel)'}" stroke="${read ? 'var(--mint)' : 'var(--ink)'}" stroke-width="${read ? 2.2 : 1.2}"/>`;
+        s += `<text x="10" y="19" font-size="12" fill="var(--soft)">página ${p}</text>`;
+        pg.forEach((id, k) => {
+          const gi = p * 8 + k, yy = 28 + k * 19;
+          const checked = st.mode === 'seq' ? st.step >= gi : (read && id === st.target);
+          const hit = id === st.target && checked;
+          if (hit) s += `<rect x="5" y="${yy - 1}" width="${pw - 10}" height="18" fill="var(--butter)"/>`;
+          s += `<text x="10" y="${yy + 13}" font-size="13" font-weight="${hit ? 700 : 400}" fill="var(--ink)" opacity="${checked || st.step < 0 ? 1 : .55}">id ${id}</text>`;
+        });
+        s += '</g>';
+      });
+      // índice: raiz e a folha certa
+      if (st.mode === 'idx') {
+        const lf = Math.floor((st.target - 1) / 8);
+        const rw = narrow ? Math.min(W, 340) : idxW, rx = 0;
+        const root = { x: rx, y: 18, w: rw, h: 52 }, leaf = { x: rx, y: narrow ? 120 : 140, w: rw, h: 52 };
+        const on1 = st.step >= 0, on2 = st.step >= 1;
+        const node = (n, on, title, keys, hiK) => {
+          let g = `<g transform="translate(${n.x},${n.y})"><rect width="${n.w}" height="${n.h}" fill="${on ? 'var(--f-mint)' : 'var(--f-blue)'}" stroke="${on ? 'var(--mint)' : 'var(--ink)'}" stroke-width="${on ? 2.2 : 1.2}"/>`;
+          g += `<text x="10" y="-6" font-size="12" fill="var(--soft)">${title}</text>`;
+          const cw = (n.w - 12) / keys.length;
+          keys.forEach((k, j) => { const h = k === hiK && on; if (h) g += `<rect x="${6 + j * cw}" y="14" width="${cw - 2}" height="24" fill="var(--butter)"/>`; g += `<text x="${6 + j * cw + cw / 2}" y="31" text-anchor="middle" font-size="12" font-weight="${h ? 700 : 400}" fill="var(--ink)">${k}</text>`; });
+          return g + '</g>';
+        };
+        const seps = [1, 9, 17, 25, 33, 41, 49, 57];
+        s += node(root, on1, 'índice: raiz', seps, seps[lf]);
+        s += node(leaf, on2, `índice: folha ${lf + 1} de 8`, Array.from({ length: 8 }, (_, i) => lf * 8 + i + 1), st.target);
+        s += `<path d="M${root.x + 6 + (lf + .5) * (root.w - 12) / 8} ${root.y + root.h} L${leaf.x + leaf.w / 2} ${leaf.y - 18}" stroke="${on2 ? 'var(--mint)' : 'var(--soft)'}" stroke-width="${on2 ? 3 : 1.4}" fill="none"/>`;
+        if (st.step >= 2) {
+          const cols2 = cols, px = hx + (t.p % cols2) * (pw + gap) + pw / 2, py = hy + Math.floor(t.p / cols2) * (ph + gap) + 28 + t.s * 19 + 9;
+          const sx = leaf.x + 6 + (((st.target - 1) % 8) + .5) * (leaf.w - 12) / 8, sy = leaf.y + leaf.h;
+          s += `<path d="M${sx} ${sy} C${sx} ${sy + 60},${px - 40} ${py},${px - pw / 2 + 4} ${py}" fill="none" stroke="var(--blue)" stroke-width="2.6" stroke-dasharray="6 5" marker-end="url(#a1)"/>`;
+          s += `<text x="${sx + 8}" y="${sy + 20}" font-size="12" fill="var(--blue)">ctid (${t.p},${t.s + 1})</text>`;
+        }
+      }
+      svg.innerHTML = `<defs><marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="var(--blue)"/></marker></defs>${s}`;
+      readout();
+    }
+
+    function readout() {
+      const t = where(st.target);
+      rPlan.textContent = st.mode === 'seq' ? 'Seq Scan' : 'Index Scan';
+      if (st.mode === 'seq') {
+        const done = Math.max(0, st.step + 1);
+        rPg.textContent = Math.ceil(done / 8);
+        rRows.textContent = done;
+        rMsg.textContent = st.step >= 63 ? `Achou o id ${st.target} na página ${t.p}, mas leu as 8 páginas: sem índice, não dá para saber que não há outro.` : '';
+      } else {
+        rPg.textContent = Math.max(0, Math.min(st.step + 1, 3));
+        rRows.textContent = st.step >= 2 ? 1 : 0;
+        rMsg.textContent = st.step >= 2 ? `2 páginas do índice + 1 do heap. Com 64 linhas e 8 por página: log₈(64) = 2 níveis.` : '';
+      }
+    }
+
+    function run() {
+      clearInterval(st.timer);
+      const v = Math.round(Number(q.value));
+      st.target = v >= 1 && v <= 64 ? v : 42; q.value = st.target;
+      const last = st.mode === 'seq' ? 63 : 2;
+      if (reduce) { st.step = last; draw(); return; }
+      st.step = -1; draw();
+      st.timer = setInterval(() => { st.step++; draw(); if (st.step >= last) clearInterval(st.timer); }, st.mode === 'seq' ? 45 : 420);
+    }
+    const setMode = (m) => { st.mode = m; bs.setAttribute('aria-pressed', m === 'seq'); bi.setAttribute('aria-pressed', m === 'idx'); run(); };
+    bs.addEventListener('click', () => setMode('seq'));
+    bi.addEventListener('click', () => setMode('idx'));
+    go.addEventListener('click', run);
+    q.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+    st.step = 63; // abre já com uma varredura completa desenhada
+    const ro1 = new ResizeObserver(draw); ro1.observe(box);
+  }
+  </script>
+</Base>

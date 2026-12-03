@@ -1,0 +1,239 @@
+---
+import Base from '../layouts/Base.astro';
+
+const modos = [
+  ['AS', 'ACCESS SHARE', 'Leituras comuns (SELECT). Só conflita com AX.'],
+  ['RS', 'ROW SHARE', 'Leituras que travam linhas (SELECT ... FOR UPDATE / FOR SHARE).'],
+  ['RX', 'ROW EXCLUSIVE', 'Escritas comuns (INSERT, UPDATE, DELETE, COPY).'],
+  ['SUX', 'SHARE UPDATE EXCLUSIVE', 'Manutenção online (VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY, VALIDATE CONSTRAINT).'],
+  ['S', 'SHARE', 'CREATE INDEX sem CONCURRENTLY. Bloqueia escritas na tabela.'],
+  ['SRX', 'SHARE ROW EXCLUSIVE', 'CREATE TRIGGER e alguns ALTER TABLE (ex.: adicionar chave estrangeira).'],
+  ['X', 'EXCLUSIVE', 'REFRESH MATERIALIZED VIEW CONCURRENTLY ou LOCK TABLE ... EXCLUSIVE. Só deixa SELECT passar.'],
+  ['AX', 'ACCESS EXCLUSIVE', 'ALTER TABLE, DROP, TRUNCATE, VACUUM FULL, REINDEX. Bloqueia tudo, até SELECT.'],
+];
+const tiposBBG = [
+  ['Shared (S)', 'Várias transações leem ao mesmo tempo; ninguém altera.', 'FOR SHARE na linha; SHARE na tabela.'],
+  ['Exclusive (X)', 'Uma transação lê e altera; ninguém mais pega lock nenhum.', 'FOR UPDATE na linha; ACCESS EXCLUSIVE na tabela.'],
+  ['Update (U)', 'Reserva a linha que será alterada, para evitar deadlock entre dois leitores que querem atualizar.', 'Não existe com esse nome. O equivalente é SELECT ... FOR UPDATE.'],
+  ['Schema', 'Protege a estrutura (colunas, tipos) enquanto alguém usa a tabela.', 'Todo SELECT pega ACCESS SHARE; DDL pede ACCESS EXCLUSIVE.'],
+  ['Bulk update (BU)', 'Usado em cargas em massa para reduzir o número de locks.', 'Não existe. COPY pega ROW EXCLUSIVE, como um INSERT.'],
+  ['Key-range', 'Trava uma faixa do índice para evitar leituras fantasmas.', 'Não existe. Em SERIALIZABLE, o Postgres usa predicate locks (SIRead) e aborta quem violaria a serialização.'],
+  ['Row-level', 'Trava só as linhas tocadas; o resto da tabela segue livre.', 'Sim: quatro modos, gravados na própria linha (xmax), sem limite de quantidade.'],
+  ['Page-level', 'Trava uma página inteira de dados.', 'Não é exposto para dados de usuário.'],
+  ['Table-level', 'Trava a tabela toda: simples, mas derruba a concorrência.', 'Sim: oito modos, da tabela abaixo. O Postgres nunca escala locks de linha para tabela.'],
+];
+---
+<Base slug="locks" titulo="Locks e concorrência" lede="Duas transações, uma tabela. Escolha o que cada uma executa e veja se elas rodam juntas ou se a segunda fica esperando." fontesUsadas={['bbgLocks', 'pgLocks', 'interdb']}>
+  <section class="band peach wide" aria-label="Simulador de locks">
+    <div class="sim">
+      <div class="who">
+        <label for="t1">Transação 1 (começou antes)</label>
+        <select id="t1"></select>
+        <label for="t2">Transação 2</label>
+        <select id="t2"></select>
+        <label class="chk"><input type="checkbox" id="same" checked /> mexem na mesma linha</label>
+      </div>
+      <div class="tl" id="tl" aria-live="polite"></div>
+    </div>
+    <div class="mx-wrap">
+      <div class="scroll">
+        <table class="mx" id="mx" aria-label="Matriz de conflitos de locks de tabela"></table>
+      </div>
+      <ul class="legend" id="lg">
+        {modos.map(([a, n, d]) => (
+          <li data-m={a}>
+            <span class="lm"><b>{a}</b> <span>{n}</span></span>
+            <small>{d}</small>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </section>
+
+  <article class="prose">
+    <h2>Por que locks existem</h2>
+    <p>Locks impedem que transações concorrentes estraguem os dados umas das outras. No Postgres, leituras e escritas comuns quase não brigam, graças ao <a href="./mvcc-vacuum.html">MVCC</a>: cada transação enxerga uma foto consistente dos dados, e um <code>SELECT</code> não bloqueia um <code>UPDATE</code>, nem o contrário. Os conflitos de verdade aparecem em dois lugares: duas escritas na <strong>mesma linha</strong>, e comandos de <strong>DDL</strong> (<em>Data Definition Language</em> — os que alteram a estrutura, como <code>ALTER</code>, <code>DROP</code>, <code>TRUNCATE</code> e <code>CREATE INDEX</code>) contra todo o resto.</p>
+
+    <h2>Os oito modos de tabela</h2>
+    <p>Todo comando pega um lock na tabela, mesmo o <code>SELECT</code>. O nome dos modos engana: <em>ROW EXCLUSIVE</em> é um lock de tabela, que o <code>UPDATE</code> pega. A matriz acima diz quem conflita com quem. Os pares que mais importam no dia a dia:</p>
+    <ul>
+      <li><code>SELECT</code> (ACCESS SHARE) só conflita com ACCESS EXCLUSIVE.</li>
+      <li><code>CREATE INDEX</code> (SHARE) bloqueia escritas durante toda a criação. <code>CREATE INDEX CONCURRENTLY</code> (SHARE UPDATE EXCLUSIVE) não bloqueia.</li>
+      <li>Quase todo <code>ALTER TABLE</code>, <code>TRUNCATE</code>, <code>DROP</code>, <code>VACUUM FULL</code> e <code>REINDEX</code> sem CONCURRENTLY pegam ACCESS EXCLUSIVE, que bloqueia até leituras.</li>
+    </ul>
+
+    <h2>A fila que derruba produção</h2>
+    <p>Este é o incidente de lock mais comum no Postgres, e ele não aparece na matriz:</p>
+  </article>
+
+  <div class="queue wide" aria-label="Fila de locks">
+    <div class="qrow"><span>T1 <code>SELECT</code> demorado</span><div class="qbar"><i class="run" style="left:0;width:78%">ACCESS SHARE, rodando</i></div></div>
+    <div class="qrow"><span>T2 <code>ALTER TABLE ... ADD COLUMN</code></span><div class="qbar"><i class="wait" style="left:12%;width:66%">espera T1 (precisa de ACCESS EXCLUSIVE)</i><i class="run" style="left:78%;width:6%"></i></div></div>
+    <div class="qrow"><span>T3, T4, T5… <code>SELECT</code> simples</span><div class="qbar"><i class="wait" style="left:20%;width:64%">esperam T2, que está na frente da fila</i><i class="run" style="left:84%;width:12%"></i></div></div>
+  </div>
+
+  <article class="prose">
+    <p>T2 não consegue o lock porque T1 está lendo. Até aí, tudo bem. O problema é que T2 entra na fila, e todo comando que chega depois e conflita com T2 (todos, já que ACCESS EXCLUSIVE conflita com tudo) entra atrás dela. Um <code>ADD COLUMN</code> que levaria milissegundos trava todas as leituras da tabela enquanto o <code>SELECT</code> demorado — ou uma conexão esquecida em <code>idle in transaction</code> — não termina. A defesa são dois timeouts: um na migração e outro no banco:</p>
+<pre><code>-- na migração: falha rápido e libera a fila se o lock demorar
+SET lock_timeout = '3s';
+SET statement_timeout = '10s';
+ALTER TABLE pedidos ADD COLUMN observacao text;
+
+-- no banco/role da aplicação: encerra sessões esquecidas com BEGIN aberto
+ALTER ROLE app_user SET idle_in_transaction_session_timeout = '30s';</code></pre>
+
+    <h3>Migrações sem derrubar o ar</h3>
+    <ul>
+      <li><strong><code>CREATE INDEX CONCURRENTLY</code>, <code>DROP INDEX CONCURRENTLY</code> e <code>REINDEX INDEX CONCURRENTLY</code></strong>: sem <code>CONCURRENTLY</code>, criar um índice pega <code>SHARE</code> (bloqueia escritas) e apagar/recriar pega <code>ACCESS EXCLUSIVE</code> (bloqueia tudo). Com <code>CONCURRENTLY</code>, pega só <code>SHARE UPDATE EXCLUSIVE</code> — lembre apenas que ele não pode rodar dentro de <code>BEGIN ... COMMIT</code> e, se falhar, pode deixar um índice <code>INVALID</code> (veja como verificar na lição de <a href="./tipos-de-indice.html#concurrently">tipos de índice</a>).</li>
+      <li><strong><code>ADD COLUMN ... DEFAULT</code> com valor constante</strong>: desde o Postgres 11, não reescreve mais a tabela — é instantâneo no catálogo (mas ainda precisa do <code>lock_timeout</code> porque pede <code>ACCESS EXCLUSIVE</code> por um instante). Cuidado apenas com defaults voláteis como <code>random()</code>, que ainda reescrevem.</li>
+      <li><strong><code>CHECK</code>, <code>FOREIGN KEY</code> e <code>NOT NULL</code> em dois passos</strong>: em vez de varrer a tabela inteira segurando <code>ACCESS EXCLUSIVE</code>, adicione como <code>NOT VALID</code> e valide depois (a validação pega só <code>SHARE UPDATE EXCLUSIVE</code>, sem bloquear leituras nem escritas):</li>
+    </ul>
+<pre><code>-- criar e remover índices sem travar tráfego (fora de BEGIN...COMMIT)
+CREATE INDEX CONCURRENTLY pedidos_cliente_idx ON pedidos (cliente_id);
+DROP INDEX CONCURRENTLY pedidos_velho_idx;
+
+-- constraint sem varrer a tabela travada
+SET lock_timeout = '3s';
+ALTER TABLE pedidos ADD CONSTRAINT pedidos_total_pos
+  CHECK (total &gt;= 0) NOT VALID;          -- rápido, só valida linhas novas
+ALTER TABLE pedidos VALIDATE CONSTRAINT pedidos_total_pos; -- varre sem travar</code></pre>
+
+    <h2>Locks de linha</h2>
+    <p>Linhas têm quatro modos próprios, gravados na própria tupla. Não ocupam memória compartilhada, então o Postgres pode travar milhões de linhas sem precisar escalar para um lock de tabela.</p>
+  </article>
+  <div class="wide scroll">
+    <table class="rowmx">
+      <thead><tr><th>Pedido \ já existe</th><th><code>FOR KEY SHARE</code></th><th><code>FOR SHARE</code></th><th><code>FOR NO KEY UPDATE</code></th><th><code>FOR UPDATE</code></th></tr></thead>
+      <tbody>
+        <tr><th><code>FOR KEY SHARE</code></th><td class="ok">ok</td><td class="ok">ok</td><td class="ok">ok</td><td class="no">espera</td></tr>
+        <tr><th><code>FOR SHARE</code></th><td class="ok">ok</td><td class="ok">ok</td><td class="no">espera</td><td class="no">espera</td></tr>
+        <tr><th><code>FOR NO KEY UPDATE</code></th><td class="ok">ok</td><td class="no">espera</td><td class="no">espera</td><td class="no">espera</td></tr>
+        <tr><th><code>FOR UPDATE</code></th><td class="no">espera</td><td class="no">espera</td><td class="no">espera</td><td class="no">espera</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <article class="prose">
+    <p>Um <code>UPDATE</code> que não altera colunas de chave pega FOR NO KEY UPDATE; <code>DELETE</code> e updates de chave pegam FOR UPDATE. Inserir uma linha com chave estrangeira pega FOR KEY SHARE na linha referenciada, e é por isso que atualizar o pai sem mexer na chave não bloqueia quem insere filhos.</p>
+
+    <h2>Lock pessimista e lock otimista</h2>
+    <p>Quando a disputa é entre usuários da aplicação, e não entre comandos de DDL, entram as duas estratégias clássicas: travar antes de mexer, ou conferir a versão na hora de gravar. Elas têm <a href="./pessimista-otimista.html">uma lição só para elas</a>, com simulação.</p>
+
+    <h2>Deadlock</h2>
+    <p>T1 trava a linha A e pede a B; T2 trava a B e pede a A. Nenhuma pode continuar. Depois de <code>deadlock_timeout</code> (1 segundo por padrão), o Postgres verifica o ciclo e aborta uma das duas com <code>ERROR: deadlock detected</code>. A prevenção é sempre travar na mesma ordem, por exemplo atualizando por <code>id</code> crescente:</p>
+<pre><code>UPDATE contas SET saldo = saldo - 100 WHERE id IN (7, 3) ;  -- ordem indefinida
+
+SELECT * FROM contas WHERE id IN (3, 7) ORDER BY id FOR UPDATE;  -- trava 3, depois 7
+UPDATE contas SET saldo = ... WHERE id = 3;
+UPDATE contas SET saldo = ... WHERE id = 7;</code></pre>
+
+    <h2>Quem está bloqueando quem</h2>
+<pre><code>SELECT
+  esperando.pid                       AS pid_esperando,
+  now() - esperando.query_start       AS tempo_espera,
+  esperando.query                     AS query_esperando,
+  bloqueador.pid                      AS pid_bloqueador,
+  bloqueador.state                    AS estado_bloqueador,
+  bloqueador.query                    AS query_bloqueadora
+FROM pg_stat_activity esperando
+JOIN LATERAL unnest(pg_blocking_pids(esperando.pid)) AS blk(pid) ON true
+JOIN pg_stat_activity bloqueador ON bloqueador.pid = blk.pid;</code></pre>
+    <p>Para encerrar o bloqueador: <code>SELECT pg_cancel_backend(pid)</code> cancela a consulta, <code>pg_terminate_backend(pid)</code> derruba a conexão (necessário se ele estiver em <code>idle in transaction</code>).</p>
+
+    <h2>Outros nomes de lock que você vai encontrar</h2>
+    <p>Livros genéricos de banco de dados (e guias como o da ByteByteGo) listam nove tipos clássicos de lock, muitos herdados do SQL Server. Veja como cada um se traduz no Postgres:</p>
+  </article>
+  <div class="grid3 wide">
+    {tiposBBG.map(([n, d, pg]) => (
+      <div class="card"><h3>{n}</h3><p>{d}</p><p class="pg"><b>No Postgres:</b> {pg}</p></div>
+    ))}
+  </div>
+
+  <style is:global>
+    .sim{display:grid;grid-template-columns:minmax(0,280px) minmax(0,1fr);gap:var(--space-md);align-items:start}
+    .who{display:grid;gap:var(--space-2xs)}
+    .who select{width:100%;margin-bottom:var(--space-xs)}
+    .chk{display:flex;align-items:center;gap:var(--space-xs)}
+    .chk input{width:22px;min-height:22px}
+    .tl{background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-md)}
+    .tr{display:grid;grid-template-columns:3.2em minmax(0,1fr);gap:var(--space-xs);align-items:center;margin-bottom:var(--space-xs)}
+    .tr>b{font-size:14px}
+    .bar{position:relative;height:38px;background:var(--bg);border-radius:0}
+    .bar i,.qbar i{position:absolute;top:0;bottom:0;border-radius:0;display:flex;align-items:center;padding:0 var(--space-sm);font-style:normal;font-size:13px;font-weight:700;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--ink)}
+    .run{background:var(--f-mint);border:1.5px solid var(--mint)}
+    .wait{background:var(--f-peach);border:1.5px dashed var(--coral)}
+    .commit{position:absolute;top:-6px;bottom:-6px;width:2px;background:var(--ink)}
+    .verdict{font-size:16px;margin-top:var(--space-2xs)}
+    .verdict .vt{display:block;font-family:var(--display);font-size:22px;margin-bottom:var(--space-3xs)}
+    .verdict.no .vt{color:var(--coral)}.verdict.ok .vt{color:var(--mint)}
+    .mx-wrap{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--space-md);margin-top:var(--space-md);align-items:start}
+    .mx{border-collapse:separate;border-spacing:3px;width:auto;margin:0}
+    .mx th{border:0;font-size:13px;font-weight:700;color:var(--ink);padding:var(--space-3xs) var(--space-2xs);text-align:center}
+    .mx td{width:40px;height:34px;border:0;border-radius:0;padding:0;text-align:center;font-size:12px;cursor:pointer}
+    .mx td.ok{background:var(--f-mint)}.mx td.no{background:var(--coral);color:var(--on-strong)}
+    .mx td.sel{outline:3px solid var(--ink);outline-offset:1px}
+    .mx .hl{background:var(--butter);border-radius:0}
+    .legend{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-xs) var(--space-md);font-size:13.5px}
+    .legend li{padding:var(--space-2xs) var(--space-xs);border:1px solid transparent}
+    .legend li.hl{background:var(--butter);border-color:var(--ink)}
+    .legend .lm{display:flex;align-items:baseline;gap:var(--space-xs);line-height:1.25}
+    .legend b{font-family:var(--mono);font-weight:900;display:inline-block;min-width:2.6em}
+    .legend small{display:block;color:var(--soft);font-size:12.5px;line-height:1.35;margin-top:2px}
+    .legend li.hl small{color:var(--ink)}
+    .queue{display:grid;gap:var(--space-xs);margin:var(--space-2xs) 0 var(--space-lg);background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-md)}
+    .qrow{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr);gap:var(--space-sm);align-items:center;font-size:14px}
+    .qbar{position:relative;height:36px;background:var(--bg);border-radius:0}
+    .rowmx td,.rowmx th{text-align:center}
+    .rowmx td.ok{background:var(--f-mint)}.rowmx td.no{background:var(--f-peach);font-weight:700}
+    .rowmx tbody th{text-align:left;border-bottom:1px solid var(--line);font-weight:700}
+    .pg{font-size:14.5px;color:var(--soft)}
+    .pg b{color:var(--ink)}
+    @media(max-width:860px){.sim,.mx-wrap{grid-template-columns:minmax(0,1fr)}.qrow{grid-template-columns:minmax(0,1fr)}}
+    @media(max-width:560px){.legend{grid-template-columns:minmax(0,1fr)}}
+  </style>
+  <script is:inline>
+  {
+    const M = ['AS', 'RS', 'RX', 'SUX', 'S', 'SRX', 'X', 'AX'];
+    const conf = { AS: ['AX'], RS: ['X', 'AX'], RX: ['S', 'SRX', 'X', 'AX'], SUX: ['SUX', 'S', 'SRX', 'X', 'AX'], S: ['RX', 'SUX', 'SRX', 'X', 'AX'], SRX: ['RX', 'SUX', 'S', 'SRX', 'X', 'AX'], X: ['RS', 'RX', 'SUX', 'S', 'SRX', 'X', 'AX'], AX: M };
+    const rconf = { KS: ['UP'], SH: ['NKU', 'UP'], NKU: ['SH', 'NKU', 'UP'], UP: ['KS', 'SH', 'NKU', 'UP'] };
+    const rname = { KS: 'FOR KEY SHARE', SH: 'FOR SHARE', NKU: 'FOR NO KEY UPDATE', UP: 'FOR UPDATE' };
+    const full = { AS: 'ACCESS SHARE', RS: 'ROW SHARE', RX: 'ROW EXCLUSIVE', SUX: 'SHARE UPDATE EXCLUSIVE', S: 'SHARE', SRX: 'SHARE ROW EXCLUSIVE', X: 'EXCLUSIVE', AX: 'ACCESS EXCLUSIVE' };
+    const cmds = [
+      ['SELECT', 'AS', null], ['SELECT ... FOR SHARE', 'RS', 'SH'], ['SELECT ... FOR UPDATE', 'RS', 'UP'],
+      ['INSERT', 'RX', null], ['UPDATE (sem mudar a chave)', 'RX', 'NKU'], ['DELETE', 'RX', 'UP'],
+      ['VACUUM', 'SUX', null], ['CREATE INDEX CONCURRENTLY', 'SUX', null], ['CREATE INDEX', 'S', null],
+      ['CREATE TRIGGER', 'SRX', null], ['LOCK TABLE ... IN EXCLUSIVE MODE', 'X', null],
+      ['ALTER TABLE ... ADD COLUMN', 'AX', null], ['TRUNCATE', 'AX', null], ['VACUUM FULL', 'AX', null],
+    ];
+    const $ = (id) => document.getElementById(id);
+    const opts = cmds.map((c, i) => `<option value="${i}">${c[0]}</option>`).join('');
+    $('t1').innerHTML = opts; $('t2').innerHTML = opts;
+    $('t1').value = 0; $('t2').value = 11;
+
+    function render() {
+      const a = cmds[+$('t1').value], b = cmds[+$('t2').value], same = $('same').checked;
+      const tWait = conf[b[1]].includes(a[1]);
+      const rWait = !tWait && same && a[2] && b[2] && rconf[b[2]].includes(a[2]);
+      const wait = tWait || rWait;
+      let why;
+      if (tWait) why = `${b[0]} pede <b>${full[b[1]]}</b> na tabela, que conflita com o <b>${full[a[1]]}</b> de ${a[0]}. Espera o COMMIT ou ROLLBACK da transação 1.`;
+      else if (rWait) why = `Na tabela os modos combinam (${full[a[1]]} e ${full[b[1]]}), mas as duas querem a mesma linha: ${rname[b[2]]} conflita com ${rname[a[2]]}.`;
+      else why = `${full[b[1]]} é compatível com ${full[a[1]]}${same && a[2] && b[2] ? ', e os locks de linha também' : ''}. As duas seguem em paralelo.`;
+      $('tl').innerHTML = `
+        <div class="tr"><b>T1</b><div class="bar"><i class="run" style="left:0;width:60%">${a[0]}</i><span class="commit" style="left:60%" title="COMMIT"></span></div></div>
+        <div class="tr"><b>T2</b><div class="bar">${wait ? `<i class="wait" style="left:15%;width:45%">esperando</i><i class="run" style="left:60%;width:36%">${b[0]}</i>` : `<i class="run" style="left:15%;width:45%">${b[0]}</i>`}</div></div>
+        <div class="verdict ${wait ? 'no' : 'ok'}"><strong class="vt">${wait ? 'T2 espera' : 'Rodam juntas'}</strong>${why}</div>`;
+      $('mx').innerHTML = `<thead><tr><th></th>${M.map((m) => `<th class="${m === a[1] ? 'hl' : ''}">${m}</th>`).join('')}</tr></thead><tbody>` +
+        M.map((r) => `<tr><th class="${r === b[1] ? 'hl' : ''}">${r}</th>${M.map((c) => `<td data-r="${r}" data-c="${c}" class="${conf[r].includes(c) ? 'no' : 'ok'}${r === b[1] && c === a[1] ? ' sel' : ''}" title="${full[r]} pedido com ${full[c]} já concedido">${conf[r].includes(c) ? '×' : ''}</td>`).join('')}</tr>`).join('') + '</tbody>';
+      document.querySelectorAll('#lg li').forEach((li) => li.classList.toggle('hl', li.dataset.m === a[1] || li.dataset.m === b[1]));
+    }
+    $('mx').addEventListener('click', (e) => {
+      const td = e.target.closest('td'); if (!td) return;
+      $('t2').value = cmds.findIndex((c) => c[1] === td.dataset.r);
+      $('t1').value = cmds.findIndex((c) => c[1] === td.dataset.c);
+      render();
+    });
+    ['t1', 't2', 'same'].forEach((id) => $(id).addEventListener('change', render));
+    render();
+  }
+  </script>
+</Base>

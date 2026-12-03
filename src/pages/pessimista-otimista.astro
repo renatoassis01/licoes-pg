@@ -1,0 +1,251 @@
+---
+import Base from '../layouts/Base.astro';
+---
+<Base slug="pessimista-otimista" titulo="Lock pessimista e otimista" lede="Ana e Bruno tentam comprar o último ingresso ao mesmo tempo. Escolha uma estratégia e avance passo a passo para ver quem leva, quem espera e quem é avisado." fontesUsadas={['pgSelect', 'pgIso', 'pgLocks', 'bbgLocks']}>
+  <section class="band butter wide" aria-label="Simulação de concorrência">
+    <div class="ctrls" role="group" aria-label="Estratégia">
+      <button data-m="nada" aria-pressed="false">Sem controle</button>
+      <button data-m="pess" aria-pressed="true">Pessimista</button>
+      <button data-m="otim" aria-pressed="false">Otimista</button>
+      <button data-m="atom" aria-pressed="false">UPDATE atômico</button>
+    </div>
+    <div class="stage">
+      <div class="steps">
+        <div class="lanes" aria-hidden="true"><span>Ana</span><span>Bruno</span></div>
+        <ol id="st"></ol>
+        <div class="ctrls nav">
+          <button id="prev">Voltar</button>
+          <button id="next" class="pri">Próximo passo</button>
+          <button id="all">Ver até o fim</button>
+        </div>
+      </div>
+      <aside class="row" aria-live="polite">
+        <div class="rowcard" id="rc"></div>
+        <div class="out" id="out"></div>
+      </aside>
+    </div>
+  </section>
+
+  <article class="prose">
+    <h2>O problema: lost update</h2>
+    <p>Em <code>READ COMMITTED</code>, o nível padrão do Postgres, ler um valor e depois gravar em cima dele, em dois comandos separados, não é seguro. Entre a leitura e a escrita, outra transação pode ter mudado a linha. No modo “Sem controle”, Ana e Bruno leem estoque 1, os dois vendem, e o show tem dois ingressos vendidos para um lugar. Nenhum erro aparece: a segunda gravação simplesmente apaga a primeira.</p>
+    <p>Há duas famílias de solução, e uma terceira que muitas vezes dispensa as duas.</p>
+  </article>
+
+  <div class="grid2 wide">
+    <div class="card">
+      <h3>Pessimista: trava antes de mexer</h3>
+      <p>Supõe que vai haver conflito. Lê a linha já pegando o lock, e quem chegar depois espera o <code>COMMIT</code>.</p>
+<pre><code>BEGIN;
+SELECT estoque FROM ingressos WHERE id = 1 FOR UPDATE;
+-- Bruno, com o mesmo FOR UPDATE, espera aqui
+UPDATE ingressos SET estoque = estoque - 1 WHERE id = 1;
+COMMIT;</code></pre>
+      <p><span class="tag">bom para</span> disputa alta pela mesma linha e transações curtas: estoque, saldo, reserva de assento.</p>
+      <p><span class="tag no">custa</span> conexões presas esperando e risco de deadlock. Nunca segure o lock enquanto espera o usuário, uma API externa ou um e-mail.</p>
+    </div>
+    <div class="card">
+      <h3>Otimista: confere na hora de gravar</h3>
+      <p>Supõe que conflito é raro. Não trava nada na leitura; guarda a versão lida e só grava se ela ainda for a mesma.</p>
+<pre><code>SELECT estoque, versao FROM ingressos WHERE id = 1;  -- versao = 7
+-- ... sem transação aberta enquanto o usuário decide ...
+UPDATE ingressos SET estoque = estoque - 1, versao = versao + 1
+WHERE id = 1 AND versao = 7;
+-- 1 linha: gravou.  0 linhas: alguém mudou antes; recarregue</code></pre>
+      <p><span class="tag">bom para</span> edições longas e pouca disputa: formulários, CMS, APIs REST com <code>ETag</code> e <code>If-Match</code>.</p>
+      <p><span class="tag no">custa</span> retrabalho quando há conflito, e a aplicação precisa tratar o “0 linhas”.</p>
+    </div>
+  </div>
+
+  <article class="prose">
+    <h2>Quando a disputa aumenta</h2>
+    <p>Com dois usuários, as duas estratégias empatam. Com muitos disputando a mesma linha, o otimista começa a desperdiçar trabalho: a cada rodada só um consegue gravar, e todos os outros refazem.</p>
+  </article>
+
+  <section class="card wide cont" aria-label="Disputa pela mesma linha">
+    <label for="n">Usuários disputando a mesma linha ao mesmo tempo: <b id="nv"></b></label>
+    <input id="n" type="range" min="2" max="30" value="10" />
+    <div id="bars"></div>
+    <p class="small">Modelo simplificado: todos chegam juntos, cada transação leva 20 ms, e no otimista quem perde tenta de novo imediatamente. No pessimista ninguém refaz nada, mas a fila soma o tempo de espera de todos.</p>
+  </section>
+
+  <article class="prose">
+    <h2>Muitas vezes, nenhum dos dois: o UPDATE atômico</h2>
+    <p>Se a regra cabe num comando só, deixe o banco fazer a conta:</p>
+<pre><code>UPDATE ingressos SET estoque = estoque - 1
+WHERE id = 1 AND estoque &gt; 0
+RETURNING estoque;
+-- 1 linha: comprou.  0 linhas: esgotado</code></pre>
+    <p>O <code>UPDATE</code> trava a linha sozinho. Se Bruno chega enquanto Ana ainda não fez COMMIT, ele espera; quando Ana termina, o Postgres <strong>reavalia o WHERE na versão nova da linha</strong>, vê estoque 0 e não atualiza nada. É o modo “UPDATE atômico” da simulação: correto, sem <code>SELECT</code> antes, sem coluna de versão. Só não serve quando a decisão depende de algo que o banco não sabe calcular, como o usuário olhando a tela.</p>
+
+    <h2>Ferramentas do Postgres para cada lado</h2>
+  </article>
+  <div class="wide scroll">
+    <table>
+      <thead><tr><th>Ferramenta</th><th>Estilo</th><th>Para que serve</th></tr></thead>
+      <tbody>
+        <tr><td><code>SELECT ... FOR UPDATE</code></td><td><span class="tag no">pessimista</span></td><td>Trava as linhas lidas até o fim da transação.</td></tr>
+        <tr><td><code>FOR UPDATE NOWAIT</code></td><td><span class="tag no">pessimista</span></td><td>Em vez de esperar, falha na hora com erro. Bom para responder "outra pessoa está editando".</td></tr>
+        <tr><td><code>FOR UPDATE SKIP LOCKED</code></td><td><span class="tag no">pessimista</span></td><td>Pula as linhas já travadas. É o jeito clássico de fazer fila de jobs no Postgres: vários workers pegam tarefas diferentes sem brigar.</td></tr>
+        <tr><td><code>pg_advisory_xact_lock(chave)</code></td><td><span class="tag no">pessimista</span></td><td>Lock por um número que você escolhe, sem linha nenhuma. Serve para "só um processo roda este job por vez".</td></tr>
+        <tr><td>Coluna <code>versao</code> ou <code>atualizado_em</code></td><td><span class="tag">otimista</span></td><td>O padrão da aplicação. ORMs fazem sozinhos: <code>@Version</code> no JPA, <code>lock_version</code> no Rails, <code>[ConcurrencyCheck]</code> no EF Core.</td></tr>
+        <tr><td>Coluna de sistema <code>xmin</code></td><td><span class="tag">otimista</span></td><td>Muda a cada UPDATE da linha, então serve de versão sem criar coluna (usado pelo EF Core com Npgsql). Atenção: é detalhe interno de 32 bits do MVCC, não exponha como ETag público.</td></tr>
+        <tr><td><code>REPEATABLE READ</code> / <code>SERIALIZABLE</code></td><td><span class="tag">otimista</span></td><td>O próprio banco detecta o conflito e aborta a segunda transação com <code>could not serialize access</code>. A aplicação precisa repetir a transação inteira.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <article class="prose">
+    <h2>Fila de jobs sem briga: FOR UPDATE SKIP LOCKED</h2>
+    <p>Quando vários workers leem a mesma tabela de tarefas em paralelo, <code>FOR UPDATE</code> comum faz todo mundo esperar na primeira linha. Com <code>SKIP LOCKED</code>, cada worker pula o que outro já pegou e reserva a próxima tarefa livre em um único comando:</p>
+<pre><code>UPDATE jobs
+SET status = 'rodando', iniciado_em = now()
+WHERE id = (
+  SELECT id FROM jobs
+  WHERE status = 'pendente'
+  ORDER BY criado_em
+  FOR UPDATE SKIP LOCKED
+  LIMIT 1
+)
+RETURNING *;</code></pre>
+
+    <h2>Quando nem o UPDATE atômico basta: write skew</h2>
+    <p>O <code>UPDATE</code> atômico e o <code>REPEATABLE READ</code> protegem contra conflitos na <strong>mesma linha</strong>. Mas e quando a regra depende de <em>várias</em> linhas? Imagine a regra: <em>"pelo menos um médico precisa ficar de plantão"</em>. Ana e Bruno estão de plantão (duas linhas diferentes). Os dois conferem <code>SELECT count(*) ... = 2</code>, acham seguro sair e cada um atualiza a <em>própria</em> linha para folga. Nenhum tocou na linha do outro — resultado: zero médicos no plantão.</p>
+    <p>Esse bug se chama <strong>write skew</strong> (distorção de escrita). Três formas de resolvê-lo no Postgres:</p>
+    <ul>
+      <li>rodar a transação em <code>ISOLATION LEVEL SERIALIZABLE</code> (com retry na aplicação se vier o erro <code>40001</code>; veja <a href="./mvcc-vacuum.html">níveis de isolamento</a>);</li>
+      <li>travar um registro pai em comum (ex.: <code>SELECT ... FROM plantoes WHERE dia = '2026-12-03' FOR UPDATE</code>);</li>
+      <li>usar um lock lógico na chave do dia com <code>SELECT pg_advisory_xact_lock(hashtext('plantao:2026-12-03'))</code>.</li>
+    </ul>
+
+    <h2>Como escolher</h2>
+    <ul>
+      <li><strong>Dá para expressar num UPDATE só?</strong> Use o UPDATE atômico com a condição no WHERE.</li>
+      <li><strong>O usuário fica minutos com a tela aberta?</strong> Otimista. Uma transação aberta esperando gente segura locks e conexões.</li>
+      <li><strong>Muita gente disputa a mesma linha, em transações curtas?</strong> Pessimista. O otimista viraria uma tempestade de tentativas.</li>
+      <li><strong>Vários workers consumindo uma fila?</strong> <code>FOR UPDATE SKIP LOCKED</code>.</li>
+      <li><strong>Nos dois casos</strong>, trave sempre na mesma ordem para não criar deadlock, e configure <code>lock_timeout</code> para ninguém esperar para sempre.</li>
+    </ul>
+  </article>
+
+  <style is:global>
+    .ctrls button[data-m]{font-weight:700}
+    .stage{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:var(--space-md);align-items:start}
+    .steps{background:var(--panel);border:1px solid var(--line);border-radius:0;padding:var(--space-sm)}
+    .lanes{display:grid;grid-template-columns:2.2em minmax(0,1fr) minmax(0,1fr);gap:var(--space-xs);font-family:var(--display);font-weight:900;font-size:18px;margin-bottom:var(--space-xs)}
+    .lanes span:first-child{grid-column:2}
+    #st{list-style:none;margin:0;padding:0;display:grid;gap:var(--space-xs)}
+    .sp{display:grid;grid-template-columns:2.2em minmax(0,1fr) minmax(0,1fr);gap:var(--space-xs);align-items:start;transition:none}
+    .sp .k{font:700 13px var(--mono);color:var(--soft);padding-top:var(--space-xs);text-align:right}
+    .sp .c{grid-column:2;border-radius:0;padding:var(--space-xs) var(--space-sm);border:1.5px solid var(--line);background:var(--bg)}
+    .sp.B .c{grid-column:3}
+    .sp code{display:block;background:none;padding:0;font-size:12.5px;line-height:1.45;white-space:pre-wrap}
+    .sp .r{display:block;font-size:14px;margin-top:var(--space-2xs)}
+    .sp.fut{opacity:.28}
+    .sp.now .c{border-color:var(--ink);border-width:3px;background:var(--panel)}
+    .sp.wait .c{background:var(--f-peach);border-style:dashed;border-color:var(--coral)}
+    .sp.ok .c{background:var(--f-mint)}
+    .sp.bad .c{background:var(--f-peach);border-color:var(--coral)}
+    .sp .who{display:none;font-size:13px;margin-bottom:var(--space-3xs)}
+    .nav{margin:var(--space-sm) 0 0}
+    .rowcard{background:var(--panel);border:1.5px solid var(--ink);border-radius:0;padding:var(--space-sm) var(--space-md);position:relative}
+    .rowcard small{display:block;font-size:13px;color:var(--soft);margin-bottom:var(--space-xs)}
+    .fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-xs)}
+    .fields div{background:var(--bg);border-radius:0;padding:var(--space-xs) var(--space-sm)}
+    .fields span{display:block;font-size:12.5px;color:var(--soft)}
+    .fields b{font-size:24px;font-variant-numeric:tabular-nums}
+    .lockb{margin-top:var(--space-xs);display:flex;align-items:center;gap:var(--space-xs);font-size:15px;min-height:30px}
+    .lockb i{width:22px;height:22px;border-radius:0;flex:none}
+    .lockb.on i{background:var(--coral)}.lockb.off i{background:var(--f-mint);border:1.5px solid var(--mint)}
+    .sold{margin-top:var(--space-xs);font-size:15px}
+    .out{margin-top:var(--space-sm);border-radius:0;padding:var(--space-sm) var(--space-md);font-size:15.5px;background:var(--panel);border:1px solid var(--line)}
+    .out strong{display:block;font-family:var(--display);font-size:21px;margin-bottom:var(--space-2xs)}
+    .out.bad strong{color:var(--coral)}.out.ok strong{color:var(--mint)}
+    .cont{margin:var(--space-2xs) 0 var(--space-lg)}
+    .cont input{width:100%;margin:var(--space-xs) 0 var(--space-sm)}
+    .br{display:grid;grid-template-columns:14em minmax(0,1fr);gap:var(--space-sm);align-items:center;margin-bottom:var(--space-sm);font-size:15px}
+    .bb{display:grid;gap:var(--space-2xs)}
+    .bl{display:grid;grid-template-columns:minmax(0,1fr) 8.5em;gap:var(--space-xs);align-items:center}
+    .bl i{display:block;height:16px;border-radius:0;min-width:4px}
+    .bl.p i{background:var(--coral)}.bl.o i{background:var(--blue)}
+    .bl span{font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .small{font-size:14px;color:var(--soft);margin:var(--space-2xs) 0 0}
+    @media(max-width:900px){.stage{grid-template-columns:minmax(0,1fr)}}
+    @media(max-width:600px){.lanes,.sp{grid-template-columns:1.6em minmax(0,1fr)}.lanes span:last-child{display:none}.lanes span:first-child{grid-column:2}.lanes{display:none}.sp .who{display:block}.sp.B .c{grid-column:2;margin-left:var(--space-lg)}.br{grid-template-columns:minmax(0,1fr)}}
+  </style>
+  <script is:inline>
+  {
+    // Cada passo: quem age, o SQL, o resultado, e o estado da linha depois dele.
+    const S = (who, sql, res, st, tone = '') => ({ who, sql, res, st, tone });
+    const M = {
+      nada: { steps: [
+        S('A', 'SELECT estoque FROM ingressos\nWHERE id = 1;', 'estoque = 1. "Tem ingresso!"', { e: 1, v: 7, lock: null, sold: [] }),
+        S('B', 'SELECT estoque FROM ingressos\nWHERE id = 1;', 'estoque = 1. "Tem ingresso!"', { e: 1, v: 7, lock: null, sold: [] }),
+        S('A', 'UPDATE ingressos SET estoque = 0\nWHERE id = 1;  -- 1 - 1', 'Gravou. Ana comprou.', { e: 0, v: 7, lock: null, sold: ['Ana'] }, 'ok'),
+        S('B', 'UPDATE ingressos SET estoque = 0\nWHERE id = 1;  -- 1 - 1, com o valor velho', 'Gravou por cima. Bruno também "comprou".', { e: 0, v: 7, lock: null, sold: ['Ana', 'Bruno'] }, 'bad'),
+      ], end: ['bad', 'Dois ingressos vendidos, um lugar', 'Bruno calculou o estoque novo com um valor que já tinha mudado. Nenhum erro, nenhum aviso: é o lost update.'] },
+      pess: { steps: [
+        S('A', 'BEGIN;\nSELECT estoque FROM ingressos\nWHERE id = 1 FOR UPDATE;', 'estoque = 1, e a linha agora é de Ana.', { e: 1, v: 7, lock: 'Ana', sold: [] }),
+        S('B', 'BEGIN;\nSELECT estoque FROM ingressos\nWHERE id = 1 FOR UPDATE;', 'Esperando o lock de Ana…', { e: 1, v: 7, lock: 'Ana', sold: [] }, 'wait'),
+        S('A', 'UPDATE ingressos SET estoque = 0\nWHERE id = 1;\nCOMMIT;', 'Ana comprou. O COMMIT libera a linha.', { e: 0, v: 7, lock: 'Bruno', sold: ['Ana'] }, 'ok'),
+        S('B', '-- o SELECT de Bruno finalmente volta', 'estoque = 0. "Esgotado." Bruno faz ROLLBACK.', { e: 0, v: 7, lock: null, sold: ['Ana'] }, 'ok'),
+      ], end: ['ok', 'Correto: Bruno esperou e viu o valor novo', 'O custo foi o tempo que Bruno ficou parado. Se Ana demorasse (esperando um pagamento, por exemplo), Bruno e todos atrás dele esperariam junto.'] },
+      otim: { steps: [
+        S('A', 'SELECT estoque, versao\nFROM ingressos WHERE id = 1;', 'estoque = 1, versao = 7.', { e: 1, v: 7, lock: null, sold: [] }),
+        S('B', 'SELECT estoque, versao\nFROM ingressos WHERE id = 1;', 'estoque = 1, versao = 7.', { e: 1, v: 7, lock: null, sold: [] }),
+        S('A', 'UPDATE ingressos\nSET estoque = 0, versao = 8\nWHERE id = 1 AND versao = 7;', 'UPDATE 1. Ana comprou.', { e: 0, v: 8, lock: null, sold: ['Ana'] }, 'ok'),
+        S('B', 'UPDATE ingressos\nSET estoque = 0, versao = 8\nWHERE id = 1 AND versao = 7;', 'UPDATE 0. A versão mudou: a aplicação avisa e recarrega.', { e: 0, v: 8, lock: null, sold: ['Ana'] }, 'bad'),
+        S('B', 'SELECT estoque, versao\nFROM ingressos WHERE id = 1;', 'estoque = 0, versao = 8. "Esgotado."', { e: 0, v: 8, lock: null, sold: ['Ana'] }, 'ok'),
+      ], end: ['ok', 'Correto: ninguém esperou, Bruno foi avisado', 'Ninguém ficou travado. O preço foi o trabalho perdido de Bruno, que precisou ler de novo. Com pouca disputa, é quase de graça.'] },
+      atom: { steps: [
+        S('A', 'UPDATE ingressos\nSET estoque = estoque - 1\nWHERE id = 1 AND estoque > 0;', 'UPDATE 1, transação ainda aberta (não commitado). A linha fica travada.', { e: '0*', v: 7, lock: 'Ana', sold: ['Ana (pendente)'] }, 'ok'),
+        S('B', 'UPDATE ingressos\nSET estoque = estoque - 1\nWHERE id = 1 AND estoque > 0;', 'Esperando o COMMIT de Ana…', { e: '0*', v: 7, lock: 'Ana', sold: ['Ana (pendente)'] }, 'wait'),
+        S('A', 'COMMIT;', 'Linha liberada e estoque = 0 agora visível.', { e: 0, v: 7, lock: 'Bruno', sold: ['Ana'] }),
+        S('B', '-- o Postgres reavalia o WHERE\n-- na versão nova da linha', 'estoque > 0 é falso: UPDATE 0. "Esgotado."', { e: 0, v: 7, lock: null, sold: ['Ana'] }, 'ok'),
+      ], end: ['ok', 'Correto, com um comando só', 'Nada de SELECT antes, nada de coluna de versão. Em READ COMMITTED, quem esperou um lock de linha reconfere a condição na versão nova antes de gravar.'] },
+    };
+    const $ = (id) => document.getElementById(id);
+    let mode = 'pess', i = 0;
+    const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    function render() {
+      const m = M[mode], n = m.steps.length;
+      $('st').innerHTML = m.steps.map((s, j) => `<li class="sp ${s.who} ${j > i ? 'fut' : ''} ${j === i ? 'now' : ''} ${j <= i ? s.tone : ''}"><span class="k">${j + 1}</span><div class="c"><b class="who">${s.who === 'A' ? 'Ana' : 'Bruno'}</b><code>${esc(s.sql)}</code><span class="r">${j <= i ? esc(s.res) : ''}</span></div></li>`).join('');
+      const st = m.steps[i].st;
+      $('rc').innerHTML = `<small>ingressos, linha id = 1 · show do dia 12</small>
+        <div class="fields"><div><span>estoque</span><b>${st.e}</b></div><div><span>versao</span><b>${mode === 'otim' ? st.v : '–'}</b></div><div><span>vendidos</span><b>${st.sold.length}</b></div></div>
+        <div class="lockb ${st.lock ? 'on' : 'off'}"><i></i>${st.lock ? `Lock de linha com ${st.lock}` : 'Linha livre'}</div>
+        <div class="sold">${st.sold.length ? 'Compraram: ' + st.sold.join(' e ') : 'Ninguém comprou ainda'}</div>`;
+      const done = i === n - 1;
+      $('out').className = 'out ' + (done ? m.end[0] : '');
+      $('out').innerHTML = done ? `<strong>${m.end[1]}</strong>${m.end[2]}` : `<strong>Passo ${i + 1} de ${n}</strong>Avance para ver o que acontece com a linha.`;
+      $('prev').disabled = i === 0; $('next').disabled = done; $('all').disabled = done;
+    }
+    document.querySelectorAll('[data-m]').forEach((b) => b.addEventListener('click', () => {
+      mode = b.dataset.m; i = 0;
+      document.querySelectorAll('[data-m]').forEach((x) => x.setAttribute('aria-pressed', x === b));
+      render();
+    }));
+    $('next').addEventListener('click', () => { i = Math.min(i + 1, M[mode].steps.length - 1); render(); });
+    $('prev').addEventListener('click', () => { i = Math.max(i - 1, 0); render(); });
+    $('all').addEventListener('click', () => { i = M[mode].steps.length - 1; render(); });
+    i = 1; render(); // abre com Bruno já esperando
+
+    // disputa: N usuários na mesma linha
+    function bars() {
+      const n = +$('n').value, t = 20;
+      $('nv').textContent = n;
+      const rows = [
+        ['UPDATEs executados', n, (n * (n + 1)) / 2, ''],
+        ['Transações refeitas', 0, (n * (n - 1)) / 2, ''],
+        ['Espera somada de todos', ((n * (n - 1)) / 2) * t, 0, ' ms'],
+        ['Tempo até o último terminar', n * t, n * t, ' ms'],
+      ];
+      $('bars').innerHTML = rows.map(([lb, p, o, u]) => {
+        const mx = Math.max(p, o, 1);
+        return `<div class="br"><span>${lb}</span><div class="bb"><div class="bl p"><i style="width:${(p / mx) * 100}%"></i><span>${p.toLocaleString('pt-BR')}${u} pessimista</span></div><div class="bl o"><i style="width:${(o / mx) * 100}%"></i><span>${o.toLocaleString('pt-BR')}${u} otimista</span></div></div></div>`;
+      }).join('');
+    }
+    $('n').addEventListener('input', bars); bars();
+  }
+  </script>
+</Base>
