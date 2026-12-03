@@ -49,19 +49,26 @@
   }
 
   // Desenha a árvore num <svg>. hl = nós a destacar, hit = chave encontrada, fmt = como mostrar a chave.
-  function draw(svg, tree, { hl = new Set(), hit = null, fmt = String, fresh = new Set(), minScale = 0 } = {}) {
-    const cw = 34, nh = 30, gap = 14, vg = 62, pad = 14;
+  function draw(svg, tree, { hl = new Set(), hit = null, fmt = String, fresh = new Set(), minScale = 0, labels = false } = {}) {
+    const cw = 34, nh = 30, gap = 14, vg = 62, pad = 14, lg = labels ? 84 : 0;
     const L = tree.levels(), m = tree.m, nw = m * cw + 6;
     const leaves = L[L.length - 1];
-    const W = Math.max(pad * 2 + leaves.length * (nw + gap) - gap, 200);
+    const W = Math.max(pad * 2 + lg + leaves.length * (nw + gap) - gap, 200);
     const H = pad * 2 + L.length * nh + (L.length - 1) * vg;
     const pos = new Map();
-    leaves.forEach((n, i) => pos.set(n.id, { x: pad + i * (nw + gap), y: pad + (L.length - 1) * (nh + vg) }));
+    leaves.forEach((n, i) => pos.set(n.id, { x: pad + lg + i * (nw + gap), y: pad + (L.length - 1) * (nh + vg) }));
     for (let d = L.length - 2; d >= 0; d--) for (const n of L[d]) {
       const a = pos.get(n.kids[0].id), b = pos.get(n.kids[n.kids.length - 1].id);
       pos.set(n.id, { x: (a.x + b.x) / 2, y: pad + d * (nh + vg) });
     }
     let s = '';
+    // rótulos dos níveis na margem esquerda: o que cada fileira de páginas é
+    if (labels) L.forEach((row, d) => {
+      const y = pad + d * (nh + vg), last = d === L.length - 1;
+      const nome = L.length === 1 ? 'Raiz e folha' : d === 0 ? 'Raiz' : last ? 'Folhas' : 'Nó interno';
+      s += `<text x="${pad}" y="${y + 13}" font-size="13" font-weight="700" fill="var(--ink)">${nome}</text>`;
+      s += `<text x="${pad}" y="${y + 28}" font-size="12" fill="var(--soft)">nível ${d + 1}</text>`;
+    });
     for (let d = 0; d < L.length - 1; d++) for (const n of L[d]) {
       const p = pos.get(n.id);
       n.kids.forEach((c, i) => {

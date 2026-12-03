@@ -13,7 +13,17 @@ import Base from '../layouts/Base.astro';
       <select id="ord"><option>3</option><option selected>4</option><option>5</option><option>6</option></select>
       <button id="rst">Recomeçar</button>
     </div>
-    <div class="scroll tree" id="tb"><svg id="ts" role="img" aria-label="Árvore B+"></svg></div>
+    <div class="scroll tree" id="tb" tabindex="0" aria-label="Árvore B+; arraste ou use as setas para rolar"><svg id="ts" role="img" aria-label="Árvore B+"></svg></div>
+    <div class="legend">
+      <p class="lg-h"><strong>Como ler:</strong> cada caixa é um <strong>nó</strong>, e cada nó ocupa uma <strong>página</strong> de 8 KB no disco. Ler um nó é ler uma página.</p>
+      <ul>
+        <li><svg width="58" height="22" aria-hidden="true"><rect x="1" y="1" width="56" height="20" fill="var(--f-blue)" stroke="var(--ink)" stroke-width="1.6"/><path d="M29 5v12" stroke="var(--line)"/><text x="15" y="15" font-size="11" text-anchor="middle" fill="var(--ink)">40</text></svg><span><b>Nó interno</b> (e a raiz): só chaves separadoras, que dizem para qual página de baixo descer.</span></li>
+        <li><svg width="58" height="22" aria-hidden="true"><rect x="1" y="1" width="56" height="20" fill="var(--panel)" stroke="var(--ink)" stroke-width="1.6"/><path d="M29 5v12" stroke="var(--line)"/><text x="15" y="15" font-size="11" font-weight="700" text-anchor="middle" fill="var(--ink)">41</text><text x="43" y="15" font-size="11" font-weight="700" text-anchor="middle" fill="var(--ink)">44</text></svg><span><b>Folha</b>: as chaves de verdade, cada uma com o endereço da linha na tabela (<code>ctid</code>).</span></li>
+        <li><svg width="58" height="22" aria-hidden="true"><rect x="1" y="1" width="26" height="20" fill="var(--panel)" stroke="var(--ink)" stroke-width="1.6"/><rect x="31" y="1" width="26" height="20" fill="var(--panel)" stroke="var(--ink)" stroke-width="1.6"/><path d="M27 11h3" stroke="var(--soft)" stroke-width="1.2" marker-end="url(#lah)"/><defs><marker id="lah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8z" fill="var(--soft)"/></marker></defs></svg><span><b>Seta entre folhas</b>: aponta para a folha vizinha, para ler uma faixa em ordem.</span></li>
+        <li><svg width="58" height="22" aria-hidden="true"><rect x="1.5" y="1.5" width="55" height="19" fill="var(--f-mint)" stroke="var(--mint)" stroke-width="3"/><rect x="31" y="5" width="22" height="12" fill="var(--butter)"/></svg><span><b>Verde</b>: as páginas lidas na última operação. <b>Amarelo</b>: a chave buscada ou inserida.</span></li>
+        <li><svg width="58" height="22" aria-hidden="true"><rect x="1.5" y="1.5" width="55" height="19" fill="var(--panel)" stroke="var(--coral)" stroke-width="3"/></svg><span><b>Borda vermelha</b>: página nova, criada quando outra encheu e se dividiu.</span></li>
+      </ul>
+    </div>
     <div class="read" aria-live="polite">
       <span>Chaves <b id="r-n">0</b></span>
       <span>Altura <b id="r-h">0</b></span>
@@ -79,14 +89,34 @@ import Base from '../layouts/Base.astro';
     .tree{scrollbar-width:none}
     .tree::-webkit-scrollbar{display:none}
     .tree svg{display:block;margin:0 auto;max-width:none}
+    .tree{cursor:grab;touch-action:pan-y}
+    .tree.drag{cursor:grabbing;user-select:none}
+    .tree.more-r{mask-image:linear-gradient(to right,var(--ink) calc(100% - 64px),transparent)}
+    .tree.more-l{mask-image:linear-gradient(to left,var(--ink) calc(100% - 64px),transparent)}
+    .tree.more-l.more-r{mask-image:linear-gradient(to right,transparent,var(--ink) 64px,var(--ink) calc(100% - 64px),transparent)}
+    .legend{margin:var(--space-sm) 0 0;font-size:15px}
+    .legend .lg-h{margin:0 0 var(--space-xs);max-width:none}
+    .legend ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr));gap:var(--space-xs) var(--space-md)}
+    .legend li{display:grid;grid-template-columns:58px minmax(0,1fr);gap:var(--space-xs);align-items:start;line-height:1.35}
+    .legend svg{display:block;margin-top:1px}
     .calc{margin:var(--space-xs) 0 var(--space-lg)}
     .levels{display:grid;gap:var(--space-xs);margin:var(--space-2xs) 0 var(--space-sm)}
-    .lvl{display:grid;grid-template-columns:7.5em minmax(0,1fr) auto;gap:var(--space-sm);align-items:center;font-size:15px}
-    .lvl .bar{height:26px;border-radius:0;background:var(--f-mint);border:1.5px solid var(--mint);min-width:6px}
-    .lvl .bar.heap{background:var(--f-blue);border-color:var(--blue)}
+    .lvl{display:grid;grid-template-columns:8em minmax(0,1fr) 13em;gap:var(--space-sm);align-items:center;font-size:15px}
+    .lvl .nm{line-height:1.2}
+    .lvl .nm small{display:block;color:var(--soft);font-size:14px}
+    .lvl .trk{display:flex;justify-content:center;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0;overflow:hidden}
+    .pgx{flex:none;width:34px;height:24px;background:var(--f-blue);border:1.6px solid var(--ink)}
+    .pgx.leaf{background:var(--panel)}
+    .pgx.on{background:var(--f-mint);border:3px solid var(--mint)}
+    .more.m{display:none}
+    .more{flex:none;font-size:14px;color:var(--soft);font-variant-numeric:tabular-nums;white-space:nowrap}
     .lvl .v{font-variant-numeric:tabular-nums;white-space:nowrap}
-    .small{font-size:14px;color:var(--soft);margin:0;max-width:72ch}
-    @media(max-width:600px){.lvl{grid-template-columns:6em minmax(0,1fr);}.lvl .v{grid-column:2;white-space:normal}}
+    .lvl .v small{display:block;color:var(--soft);font-size:14px}
+    .fan{display:grid;grid-template-columns:8em minmax(0,1fr) 13em;gap:var(--space-sm);font-size:14px;color:var(--soft);text-align:center;margin:-4px 0}
+    .fan span{grid-column:2}
+    .res{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-md);align-items:baseline;margin-top:var(--space-xs);padding-top:var(--space-sm);border-top:1px solid var(--line);font-size:15px}
+    .res b{font-size:1.25rem}
+    @media(max-width:600px){.lvl,.fan{grid-template-columns:6.5em minmax(0,1fr)}.lvl .v{grid-column:2;white-space:normal;text-align:center}.lvl .v small{display:none}.pgx.x,.more.d{display:none}.more.m{display:inline}.pgx{width:26px;height:20px}.lvl .trk{gap:4px}}
   </style>
   <script is:inline src="./btree.js"></script>
   <script is:inline>
@@ -102,7 +132,8 @@ import Base from '../layouts/Base.astro';
       render();
     }
     function render() {
-      BT.draw(svg, tree, last);
+      BT.draw(svg, tree, { ...last, labels: true, minScale: 0.7 });
+      edges();
       $('r-n').textContent = tree.count;
       $('r-h').textContent = tree.levels().length;
       $('r-s').textContent = tree.splits;
@@ -126,6 +157,16 @@ import Base from '../layouts/Base.astro';
     $('k').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('ins').click(); });
     $('ord').addEventListener('change', reset);
     $('rst').addEventListener('click', reset);
+    // arrastar para rolar, e a borda esmaece do lado em que ainda há árvore
+    const box = $('tb');
+    function edges() { box.classList.toggle('more-l', box.scrollLeft > 2); box.classList.toggle('more-r', box.scrollLeft + box.clientWidth < box.scrollWidth - 2); }
+    box.addEventListener('scroll', edges, { passive: true });
+    { let x0 = null, s0 = 0;
+      box.addEventListener('pointerdown', (e) => { if (e.pointerType !== 'mouse') return; x0 = e.clientX; s0 = box.scrollLeft; box.classList.add('drag'); box.setPointerCapture(e.pointerId); });
+      box.addEventListener('pointermove', (e) => { if (x0 !== null) box.scrollLeft = s0 - (e.clientX - x0); });
+      const end = () => { x0 = null; box.classList.remove('drag'); };
+      box.addEventListener('pointerup', end); box.addEventListener('pointercancel', end); }
+    let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(render, 150); });
     reset();
 
     // calculadora de altura
@@ -139,8 +180,20 @@ import Base from '../layouts/Base.astro';
       let leaves = Math.ceil(N / leafCap), rows = [{ n: 'Folhas', pages: leaves }], cur = leaves;
       while (cur > 1) { cur = Math.ceil(cur / innerCap); rows.unshift({ n: cur === 1 ? 'Raiz' : 'Internos', pages: cur }); }
       const h = rows.length, max = Math.log10(rows[rows.length - 1].pages + 1) || 1;
-      $('lv').innerHTML = rows.map((r) => `<div class="lvl"><span>${r.n}</span><span class="bar" style="width:${Math.max(2, (Math.log10(r.pages + 1) / max) * 100)}%"></span><span class="v">${fmt.format(r.pages)} página${r.pages > 1 ? 's' : ''}</span></div>`).join('') +
-        `<div class="lvl"><span>Resultado</span><span class="bar heap" style="width:${(h + 1) * 8}%"></span><span class="v"><b>${h} páginas de índice + 1 do heap</b>, ~${fmt.format(leafCap)} entradas por folha</span></div>`;
+      const papel = (i) => i === 0 ? 'raiz' : i === h - 1 ? 'folhas' : 'nó interno';
+      const pg = (n) => `${fmt.format(n)} página${n > 1 ? 's' : ''}`;
+      // cada nível desenhado com as mesmas caixas da árvore: algumas páginas, a lida em verde, e quantas faltam
+      const caixas = (r, i) => {
+        const cap = Math.min(r.pages, [1, 5, 9, 13][Math.min(i, 3)]), meio = Math.floor((cap - 1) / 2), resto = r.pages - cap;
+        const leaf = i === h - 1 ? ' leaf' : '';
+        let out = '';
+        for (let j = 0; j < cap; j++) out += `<span class="pgx${leaf}${j === meio ? ' on' : ''}${Math.abs(j - meio) > 1 ? ' x' : ''}"></span>`;
+        const restoM = r.pages - Math.min(cap, 3);
+        return out + (resto > 0 ? `<span class="more d">+ ${fmt.format(resto)}</span>` : '') + (restoM > 0 ? `<span class="more m">+ ${fmt.format(restoM)}</span>` : '');
+      };
+      $('lv').innerHTML = rows.map((r, i) => (i ? `<div class="fan"><span>até ${fmt.format(innerCap)} filhas por página</span></div>` : '') +
+        `<div class="lvl"><span class="nm">Nível ${i + 1}<small>${papel(i)}</small></span><span class="trk" aria-hidden="true">${caixas(r, i)}</span><span class="v">${pg(r.pages)}<small>a busca lê 1</small></span></div>`).join('') +
+        `<div class="res"><b>${h} leituras no índice + 1 no heap</b><span>cada caixa é uma página de 8 KB, como na árvore lá em cima; a busca lê só a verde de cada nível. As folhas guardam ~${fmt.format(leafCap)} entradas cada.</span></div>`;
     }
     $('ty').addEventListener('change', calc); $('rows').addEventListener('input', calc); calc();
   }

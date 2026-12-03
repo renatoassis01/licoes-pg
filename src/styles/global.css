@@ -156,6 +156,8 @@ label{font-size:.9375rem}
 .foot .mast:hover{background:var(--color-accent);color:var(--color-accent-ink)}
 .foot .row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:var(--space-md) var(--space-xl);margin-top:var(--space-xl);padding-top:var(--space-md);border-top:var(--rule-bar) solid var(--color-paper)}
 .foot p{margin:0;max-width:48ch}
+.foot .gh{color:var(--color-paper);font-weight:700;text-underline-offset:.2em}
+.foot .gh:hover{background:var(--color-accent);color:var(--color-accent-ink)}
 .foot :focus-visible{outline-color:var(--color-paper)}
 
 @media(max-width:60rem){
