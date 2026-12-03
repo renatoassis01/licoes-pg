@@ -9,7 +9,7 @@ Lições ilustradas sobre como um banco de dados encontra, grava e protege seus 
 | # | Lição | Do que trata |
 | --- | --- | --- |
 | 1 | Por que índices existem | Varredura sequencial contra uma busca na árvore: quantas páginas cada uma lê. |
-| 2 | B-tree por dentro | Nós, folhas, divisões e por que três níveis bastam para centenas de milhões de linhas. |
+| 2 | B-tree por dentro | Nós, folhas, divisões e por que três ou quatro níveis bastam para centenas de milhões de linhas. |
 | 3 | Sequencial ou UUID | Como a escolha da chave primária muda quantas páginas cada inserção toca. |
 | 4 | Multicoluna, único, parcial | A ordem das colunas, os operadores que a B-tree entende e os outros tipos de índice. |
 | 5 | Lendo um EXPLAIN | Custo, linhas, loops e a conta que o planejador faz antes de escolher um plano. |

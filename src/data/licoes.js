@@ -1,7 +1,7 @@
 // Ordem e metadados das lições. A cor de cada uma pinta a faixa da figura.
 export const licoes = [
   { slug: 'indices', titulo: 'Por que índices existem', resumo: 'Varredura sequencial contra uma busca na árvore: quantas páginas cada uma lê.', cor: 'blue' },
-  { slug: 'b-tree', titulo: 'B-tree por dentro', resumo: 'Nós, folhas, divisões e por que três níveis bastam para centenas de milhões de linhas.', cor: 'mint' },
+  { slug: 'b-tree', titulo: 'B-tree por dentro', resumo: 'Nós, folhas, divisões e por que três ou quatro níveis bastam para centenas de milhões de linhas.', cor: 'mint' },
   { slug: 'chave-primaria', titulo: 'Sequencial ou UUID', resumo: 'Como a escolha da chave primária muda quantas páginas cada inserção toca.', cor: 'peach' },
   { slug: 'tipos-de-indice', titulo: 'Multicoluna, único, parcial', resumo: 'A ordem das colunas, os operadores que a B-tree entende e os outros tipos de índice.', cor: 'butter' },
   { slug: 'explain', titulo: 'Lendo um EXPLAIN', resumo: 'Custo, linhas, loops e a conta que o planejador faz antes de escolher um plano.', cor: 'blue' },

@@ -48,8 +48,8 @@ import Base from '../layouts/Base.astro';
     </ul>
     <p>O índice B-tree do Postgres é uma B+tree no estilo Lehman e Yao, com um ponteiro extra para a página da direita em cada nível. Esse ponteiro permite buscas concorrentes enquanto outra transação divide uma página. Nas folhas, o valor guardado é o <code>ctid</code> da linha no heap.</p>
 
-    <h2>Por que três ou quatro níveis bastam</h2>
-    <p>O segredo é o tamanho do nó. Uma página tem 8 KB e uma entrada de índice com chave <code>bigint</code> ocupa uns 20 bytes, então cabem centenas de entradas por página. Cada nível multiplica a capacidade por esse número:</p>
+    <h2>Por que a árvore é tão baixa</h2>
+    <p>O segredo é o tamanho do nó. Uma página tem 8 KB e uma entrada de índice com chave <code>bigint</code> ocupa uns 20 bytes, então cabem centenas de entradas por página. Cada nível multiplica a capacidade por esse número. Por isso quase toda tabela cabe em três ou quatro níveis; só bilhões de linhas com uma chave larga chegam a cinco:</p>
   </article>
 
   <section class="calc wide" aria-label="Calculadora de altura">
@@ -104,19 +104,19 @@ import Base from '../layouts/Base.astro';
     .lvl{display:grid;grid-template-columns:8em minmax(0,1fr) 13em;gap:var(--space-sm);align-items:center;font-size:15px}
     .lvl .nm{line-height:1.2}
     .lvl .nm small{display:block;color:var(--soft);font-size:14px}
-    .lvl .trk{display:flex;justify-content:center;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0;overflow:hidden}
+    .lvl .trk{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0}
+    .lvl .bx{display:flex;justify-content:center;gap:6px;max-width:100%;overflow:hidden}
     .pgx{flex:none;width:34px;height:24px;background:var(--f-blue);border:1.6px solid var(--ink)}
     .pgx.leaf{background:var(--panel)}
     .pgx.on{background:var(--f-mint);border:3px solid var(--mint)}
-    .more.m{display:none}
     .more{flex:none;font-size:14px;color:var(--soft);font-variant-numeric:tabular-nums;white-space:nowrap}
     .lvl .v{font-variant-numeric:tabular-nums;white-space:nowrap}
     .lvl .v small{display:block;color:var(--soft);font-size:14px}
-    .fan{display:grid;grid-template-columns:8em minmax(0,1fr) 13em;gap:var(--space-sm);font-size:14px;color:var(--soft);text-align:center;margin:-4px 0}
+    .fan{display:grid;grid-template-columns:8em minmax(0,1fr) 13em;gap:var(--space-sm);font-size:14px;color:var(--soft);text-align:center;margin:var(--space-2xs) 0}
     .fan span{grid-column:2}
     .res{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-md);align-items:baseline;margin-top:var(--space-xs);padding-top:var(--space-sm);border-top:1px solid var(--line);font-size:15px}
     .res b{font-size:1.25rem}
-    @media(max-width:600px){.lvl,.fan{grid-template-columns:6.5em minmax(0,1fr)}.lvl .v{grid-column:2;white-space:normal;text-align:center}.lvl .v small{display:none}.pgx.x,.more.d{display:none}.more.m{display:inline}.pgx{width:26px;height:20px}.lvl .trk{gap:4px}}
+    @media(max-width:600px){.lvl,.fan{grid-template-columns:6.5em minmax(0,1fr)}.lvl .v{grid-column:2;white-space:normal;text-align:center}.lvl .v small{display:none}.pgx{width:26px;height:20px}.lvl .trk{gap:4px}}
   </style>
   <script is:inline src="./btree.js"></script>
   <script is:inline>
@@ -184,18 +184,34 @@ import Base from '../layouts/Base.astro';
       const pg = (n) => `${fmt.format(n)} página${n > 1 ? 's' : ''}`;
       // cada nível desenhado com as mesmas caixas da árvore: algumas páginas, a lida em verde, e quantas faltam
       const caixas = (r, i) => {
-        const cap = Math.min(r.pages, [1, 5, 9, 13][Math.min(i, 3)]), meio = Math.floor((cap - 1) / 2), resto = r.pages - cap;
+        const estreito = matchMedia('(max-width:600px)').matches;
+        const cap = Math.min(r.pages, (estreito ? [1, 3, 5, 7] : [1, 5, 9, 13])[Math.min(i, 3)]), meio = Math.floor((cap - 1) / 2), resto = r.pages - cap;
         const leaf = i === h - 1 ? ' leaf' : '';
         let out = '';
-        for (let j = 0; j < cap; j++) out += `<span class="pgx${leaf}${j === meio ? ' on' : ''}${Math.abs(j - meio) > 1 ? ' x' : ''}"></span>`;
-        const restoM = r.pages - Math.min(cap, 3);
-        return out + (resto > 0 ? `<span class="more d">+ ${fmt.format(resto)}</span>` : '') + (restoM > 0 ? `<span class="more m">+ ${fmt.format(restoM)}</span>` : '');
+        for (let j = 0; j < cap; j++) out += `<span class="pgx${leaf}${j === meio ? ' on' : ''}"></span>`;
+        return `<span class="bx">${out}</span>` + (resto > 0 ? `<span class="more">+ ${fmt.format(resto)} páginas</span>` : '');
       };
       $('lv').innerHTML = rows.map((r, i) => (i ? `<div class="fan"><span>até ${fmt.format(innerCap)} filhas por página</span></div>` : '') +
-        `<div class="lvl"><span class="nm">Nível ${i + 1}<small>${papel(i)}</small></span><span class="trk" aria-hidden="true">${caixas(r, i)}</span><span class="v">${pg(r.pages)}<small>a busca lê 1</small></span></div>`).join('') +
-        `<div class="res"><b>${h} leituras no índice + 1 no heap</b><span>cada caixa é uma página de 8 KB, como na árvore lá em cima; a busca lê só a verde de cada nível. As folhas guardam ~${fmt.format(leafCap)} entradas cada.</span></div>`;
+        `<div class="lvl"><span class="nm">Nível ${i + 1}<small>${papel(i)}</small></span><span class="trk" aria-hidden="true" data-pages="${r.pages}">${caixas(r, i)}</span><span class="v">${pg(r.pages)}<small>a busca lê 1</small></span></div>`).join('') +
+        `<div class="res"><b>${h} leituras no índice + 1 no heap</b>${h >= 5 ? '<span>Cinco níveis só com bilhões de linhas e chave larga: ainda são poucas leituras.</span>' : ''}<span>cada caixa é uma página de 8 KB, como na árvore lá em cima; a busca lê só a verde de cada nível. As folhas guardam ~${fmt.format(leafCap)} entradas cada.</span></div>`;
+      encaixa();
     }
-    $('ty').addEventListener('change', calc); $('rows').addEventListener('input', calc); calc();
+    // tira caixas das pontas até a fileira caber, e acerta o "+ N"
+    function encaixa() {
+      document.querySelectorAll('.lvl .trk').forEach((t) => {
+        const total = Number(t.dataset.pages);
+        let more = t.querySelector('.more');
+        const row = t.querySelector('.bx');
+        while (row.scrollWidth > row.clientWidth) {
+          const bx = [...row.querySelectorAll('.pgx')], on = bx.findIndex((e) => e.classList.contains('on'));
+          if (bx.length <= 1) break;
+          (on >= bx.length - 1 - on ? bx[0] : bx[bx.length - 1]).remove();
+          if (!more) { more = document.createElement('span'); more.className = 'more'; t.append(more); }
+          more.textContent = `+ ${fmt.format(total - bx.length + 1)} páginas`;
+        }
+      });
+    }
+    $('ty').addEventListener('change', calc); $('rows').addEventListener('input', calc); let rzc; addEventListener('resize', () => { clearTimeout(rzc); rzc = setTimeout(calc, 150); }); calc();
   }
   </script>
 </Base>
